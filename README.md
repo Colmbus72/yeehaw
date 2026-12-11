@@ -100,7 +100,7 @@ Config lives in `~/.yeehaw/`. Press `n` from the dashboard to create your first 
 | `?` | help | `v` | session grid |
 | `q` | detach | `Q` | quit |
 
-From any window: `Ctrl+Y` dashboard · `Ctrl+H`/`Ctrl+L` prev/next window · `Ctrl+P` vault · `Ctrl+Q` leave remote barn
+From any window: `Ctrl+Y` dashboard · `Ctrl+H`/`Ctrl+L` prev/next window · `Ctrl+P` vault · `Ctrl+Q` home (local dashboard, from any session or barn)
 
 ## License
 

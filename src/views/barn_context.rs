@@ -50,6 +50,7 @@ enum EditMode {
     EditUser,
     EditPort,
     EditIdentityFile,
+    EditColor,
     // Critter creation
     NewCritterName,
     NewCritterService,
@@ -66,6 +67,9 @@ pub struct BarnContextView {
     edit_user: String,
     edit_port: String,
     edit_identity_file: String,
+    edit_color: String,
+    /// Why the last submit was refused; shown under the input until the next key.
+    edit_error: Option<String>,
     // New critter form
     new_critter_name: String,
     /// `/` filter over the focused panel.
@@ -84,6 +88,8 @@ impl BarnContextView {
             edit_user: String::new(),
             edit_port: String::new(),
             edit_identity_file: String::new(),
+            edit_color: String::new(),
+            edit_error: None,
             new_critter_name: String::new(),
             filter: ListFilter::new(),
         }
@@ -136,6 +142,8 @@ impl BarnContextView {
         self.edit_user = barn.user.clone().unwrap_or_default();
         self.edit_port = barn.port.map(|p| p.to_string()).unwrap_or_else(|| "22".to_string());
         self.edit_identity_file = barn.identity_file.clone().unwrap_or_default();
+        self.edit_color = barn.color.clone().unwrap_or_default();
+        self.edit_error = None;
         self.edit_mode = EditMode::EditHost;
         self.text_input = TextInput::new(&self.edit_host);
     }
@@ -166,7 +174,23 @@ impl BarnContextView {
             }
             EditMode::EditIdentityFile => {
                 self.edit_identity_file = value;
-                return None; // Signal save
+                self.edit_mode = EditMode::EditColor;
+                self.text_input = TextInput::new(&self.edit_color);
+            }
+            EditMode::EditColor => {
+                // Refused input stays in the field with the reason under it,
+                // rather than saving a colour the dashboard cannot draw.
+                match crate::barn_color::normalize(&value) {
+                    Ok(c) => {
+                        self.edit_color = c.unwrap_or_default();
+                        self.edit_error = None;
+                        return None; // Signal save
+                    }
+                    Err(e) => {
+                        self.edit_error = Some(e);
+                        return Some(());
+                    }
+                }
             }
             EditMode::Normal | EditMode::NewCritterName | EditMode::NewCritterService => {}
         }
@@ -186,6 +210,8 @@ impl BarnContextView {
             connection_type: original.connection_type.clone(),
             connection_config: original.connection_config.clone(),
             connectable: original.connectable,
+            // Already normalized by `advance_field`; empty means auto.
+            color: if self.edit_color.is_empty() { None } else { Some(self.edit_color.clone()) },
             // Carried, and deliberately NOT `..Default::default()`. This is an
             // edit of an existing barn: a default here is not a default, it is a
             // deletion. Dropping the identity would make the save look like a
@@ -232,6 +258,9 @@ impl BarnContextView {
             }
 
             let submitted = self.text_input.handle_input(key);
+            if !submitted {
+                self.edit_error = None;
+            }
             if submitted {
                 if self.advance_field().is_none() {
                     let updated = self.build_updated(barn);
@@ -409,10 +438,11 @@ impl BarnContextView {
         barn: &Barn,
     ) {
         let (label, step) = match self.edit_mode {
-            EditMode::EditHost => ("Host:", "1/4"),
-            EditMode::EditUser => ("User:", "2/4"),
-            EditMode::EditPort => ("Port:", "3/4"),
-            EditMode::EditIdentityFile => ("Identity file (SSH key path):", "4/4"),
+            EditMode::EditHost => ("Host:", "1/5"),
+            EditMode::EditUser => ("User:", "2/5"),
+            EditMode::EditPort => ("Port:", "3/5"),
+            EditMode::EditIdentityFile => ("Identity file (SSH key path):", "4/5"),
+            EditMode::EditColor => ("Colour (swatch name, #hex, or blank for auto):", "5/5"),
             EditMode::Normal | EditMode::NewCritterName | EditMode::NewCritterService => return,
         };
 
@@ -421,9 +451,10 @@ impl BarnContextView {
             .constraints([
                 Constraint::Length(1), // header
                 Constraint::Length(2), // title
-                Constraint::Length(4), // completed fields
+                Constraint::Length(5), // completed fields
                 Constraint::Length(1), // label
                 Constraint::Length(1), // input
+                Constraint::Length(2), // swatches / error
                 Constraint::Length(2), // hints
                 Constraint::Min(1),
             ])
@@ -448,6 +479,7 @@ impl BarnContextView {
             ("User", &self.edit_user, EditMode::EditUser),
             ("Port", &self.edit_port, EditMode::EditPort),
             ("Key", &self.edit_identity_file, EditMode::EditIdentityFile),
+            ("Colour", &self.edit_color, EditMode::EditColor),
         ];
         for (fname, fval, fmode) in &fields {
             if *fmode as u8 >= self.edit_mode as u8 {
@@ -474,14 +506,22 @@ impl BarnContextView {
         };
         self.text_input.render(frame, input_area);
 
-        let hint_text = if self.edit_mode == EditMode::EditIdentityFile {
+        if self.edit_mode == EditMode::EditColor {
+            let line = match &self.edit_error {
+                Some(e) => Line::from(Span::styled(format!("  {}", e), Style::default().fg(Color::Red))),
+                None => swatch_line(&barn.name, &self.text_input.value),
+            };
+            frame.render_widget(Paragraph::new(line), chunks[5]);
+        }
+
+        let hint_text = if self.edit_mode == EditMode::EditColor {
             "  Enter: save  Esc: cancel"
         } else {
             "  Enter: next field  Esc: cancel"
         };
         let hints = Paragraph::new(hint_text)
             .style(Style::default().fg(Color::DarkGray));
-        frame.render_widget(hints, chunks[5]);
+        frame.render_widget(hints, chunks[6]);
     }
 
     fn render_critter_form(
@@ -553,9 +593,69 @@ impl BarnContextView {
     }
 }
 
+/// The swatches, each drawn in its own colour, and a preview of what the
+/// current input would draw this barn in (the auto pick while it is blank).
+fn swatch_line(barn_name: &str, input: &str) -> Line<'static> {
+    let mut spans = vec![Span::raw("  ")];
+    for (name, hex) in crate::barn_color::SWATCHES {
+        let c = crate::barn_color::resolve(barn_name, Some(hex));
+        spans.push(Span::styled(format!("■ {}  ", name), Style::default().fg(c)));
+    }
+    if let Ok(set) = crate::barn_color::normalize(input) {
+        let c = crate::barn_color::resolve(barn_name, set.as_deref());
+        let what = if set.is_none() { "auto" } else { "preview" };
+        spans.push(Span::styled(format!("→ {} ", what), Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(format!("■ {}", barn_name), Style::default().fg(c).add_modifier(Modifier::BOLD)));
+    }
+    Line::from(spans)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn type_into(view: &mut BarnContextView, text: &str) {
+        view.text_input = TextInput::new(text);
+    }
+
+    /// The colour step is last: Enter on it saves, and every spelling of a
+    /// swatch lands as the hex the sync hash will see.
+    #[test]
+    fn the_colour_step_saves_a_normalized_colour() {
+        let original = Barn { name: "pi".into(), host: Some("10.0.0.2".into()), ..Default::default() };
+        let mut view = BarnContextView::new();
+        view.start_edit(&original);
+        for _ in 0..4 {
+            assert!(view.advance_field().is_some(), "host, user, port and key are not the last step");
+        }
+        assert_eq!(view.edit_mode, EditMode::EditColor);
+        type_into(&mut view, "Violet");
+        assert!(view.advance_field().is_none(), "colour is the last step");
+        assert_eq!(view.build_updated(&original).color.as_deref(), Some("#b48ef0"));
+    }
+
+    #[test]
+    fn a_colour_that_is_not_one_stays_in_the_field() {
+        let mut view = BarnContextView::new();
+        view.start_edit(&Barn { name: "pi".into(), ..Default::default() });
+        view.edit_mode = EditMode::EditColor;
+        type_into(&mut view, "chartreuse");
+        assert!(view.advance_field().is_some(), "refused input must not save");
+        assert_eq!(view.edit_mode, EditMode::EditColor);
+        assert!(view.edit_error.is_some());
+    }
+
+    #[test]
+    fn a_blank_colour_goes_back_to_auto() {
+        let original = Barn { name: "pi".into(), color: Some("#ff0000".into()), ..Default::default() };
+        let mut view = BarnContextView::new();
+        view.start_edit(&original);
+        assert_eq!(view.edit_color, "#ff0000", "the form opens on the barn's colour");
+        view.edit_mode = EditMode::EditColor;
+        type_into(&mut view, "");
+        assert!(view.advance_field().is_none());
+        assert_eq!(view.build_updated(&original).color, None);
+    }
 
     /// Editing a barn's host must not drop what the form does not edit.
     ///
@@ -568,6 +668,7 @@ mod tests {
             host: Some("10.0.0.2".into()),
             source: Some("ranchhand:cluster".into()),
             connectable: Some(true),
+            color: Some("#4fc9c0".into()),
             id: Some("3f0c1e8a-5f2b-4a55-9a3d-6d1c2b7e4f01".into()),
             created_at: Some("2026-08-01T10:00:00+00:00".into()),
             ..Default::default()
@@ -581,6 +682,7 @@ mod tests {
         assert_eq!(updated.host.as_deref(), Some("10.0.0.9"), "the edit must land");
         assert_eq!(updated.source, original.source);
         assert_eq!(updated.connectable, original.connectable);
+        assert_eq!(updated.color, original.color, "a host edit must keep the colour");
         assert_eq!(updated.id, original.id, "a host edit must keep the identity");
         assert_eq!(updated.created_at, original.created_at);
     }

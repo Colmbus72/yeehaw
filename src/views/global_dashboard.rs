@@ -483,7 +483,17 @@ impl GlobalDashboard {
             ])
             .split(area);
 
-        header::render_compact_header(frame, chunks[0], "YEEHAW");
+        // Which machine this dashboard is. Barn sessions say so in their red
+        // status bar; the local dashboard has no status bar, so it says so here.
+        // Its colour is the barn's own if one is set, found in the barns this
+        // render already has; an unadopted machine has no record and gets the
+        // auto pick for its hostname.
+        let machine = config::this_machine_label();
+        let machine = machine.as_deref().map(|name| {
+            let set = barns.iter().find(|b| b.name == name).and_then(|b| b.color.as_deref());
+            (name, crate::barn_color::resolve(name, set))
+        });
+        header::render_compact_header(frame, chunks[0], "YEEHAW", machine);
 
         // If in input mode, render the form overlay
         if self.input_mode != InputMode::Normal {

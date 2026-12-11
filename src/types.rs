@@ -254,6 +254,11 @@ pub struct Barn {
     pub connection_type: Option<String>,
     pub connection_config: Option<K8sBarnConnectionConfig>,
     pub connectable: Option<bool>,
+    /// What the dashboard draws this machine in, as lowercase `#rrggbb`.
+    /// `None` means "pick from the name". Shared: set it on one machine and
+    /// every machine draws this barn the same. Written only through
+    /// `barn_color::normalize`.
+    pub color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -304,6 +309,8 @@ impl Default for Barn {
             connection_type: None,
             connection_config: None,
             connectable: None,
+            // `None`: an unconfigured barn takes the colour its name picks.
+            color: None,
             id: None,
             created_at: None,
             updated_at: None,
