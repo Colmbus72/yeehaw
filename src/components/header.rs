@@ -196,15 +196,34 @@ pub fn render_header(frame: &mut Frame, area: Rect, props: &HeaderProps) {
     frame.render_widget(paragraph, area);
 }
 
-/// The dashboard's one-line title: the tumbleweed's face and the name in
-/// plain, letter-spaced text. The figlet banner took nine rows of every
-/// terminal for a word the user already knows.
-pub fn render_compact_header(frame: &mut Frame, area: Rect, text: &str) {
+/// The dashboard's title row, built apart from rendering so it can be tested.
+///
+/// With a machine, the tumbleweed's face takes that machine's colour and its
+/// name follows the title in the same colour. The title itself stays gold on
+/// every machine. The colour is resolved by the caller (`crate::barn_color`),
+/// since only it knows whether the barn has one set.
+pub fn compact_header_line(text: &str, machine: Option<(&str, Color)>) -> Line<'static> {
     let spaced: String = text.to_uppercase().chars().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
-    let line = Line::from(vec![
-        Span::styled("  ░▒ · ‿ · ▒░  ", Style::default().fg(TUMBLEWEED_COLOR).add_modifier(Modifier::BOLD)),
+    let face_color = machine.map(|(_, c)| c).unwrap_or(TUMBLEWEED_COLOR);
+    let mut spans = vec![
+        Span::styled("  ░▒ · ‿ · ▒░  ", Style::default().fg(face_color).add_modifier(Modifier::BOLD)),
         Span::styled(spaced, Style::default().fg(BRAND_COLOR).add_modifier(Modifier::BOLD)),
-    ]);
+    ];
+    if let Some((name, color)) = machine {
+        spans.push(Span::styled("  · ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            name.to_string(),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// The dashboard's one-line title: the tumbleweed's face and the name in
+/// plain, letter-spaced text, then the machine it is running on. The figlet
+/// banner took nine rows of every terminal for a word the user already knows.
+pub fn render_compact_header(frame: &mut Frame, area: Rect, text: &str, machine: Option<(&str, Color)>) {
+    let line = compact_header_line(text, machine);
     frame.render_widget(Paragraph::new(line), Rect { height: area.height.min(1), ..area });
 }
 
@@ -230,4 +249,37 @@ pub fn render_simple_header(frame: &mut Frame, area: Rect, title: &str, subtitle
 
     let header = Paragraph::new(text);
     frame.render_widget(header, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GREEN: Color = Color::Rgb(95, 194, 138);
+
+    fn text_of(line: &Line) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn the_title_row_names_the_machine_in_its_colour() {
+        let line = compact_header_line("YEEHAW", Some(("smashed-air", GREEN)));
+        assert!(text_of(&line).ends_with("Y E E H A W  · smashed-air"), "{:?}", text_of(&line));
+        assert_eq!(line.spans.last().unwrap().style.fg, Some(GREEN));
+        // The face matches the name, so the colour reads as one mark.
+        assert_eq!(line.spans[0].style.fg, Some(GREEN));
+    }
+
+    #[test]
+    fn the_title_stays_gold_whatever_the_machine_colour() {
+        let line = compact_header_line("YEEHAW", Some(("smashed-air", GREEN)));
+        assert_eq!(line.spans[1].style.fg, Some(BRAND_COLOR));
+    }
+
+    #[test]
+    fn no_machine_draws_the_title_as_before() {
+        let line = compact_header_line("YEEHAW", None);
+        assert_eq!(text_of(&line), "  ░▒ · ‿ · ▒░  Y E E H A W");
+        assert_eq!(line.spans[0].style.fg, Some(TUMBLEWEED_COLOR));
+    }
 }

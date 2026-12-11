@@ -1,4 +1,5 @@
 mod app;
+mod barn_color;
 mod config;
 mod connect;
 mod context;

@@ -129,13 +129,20 @@ bind-key -n C-p run-shell 'echo "#{pane_id}" > ~/.yeehaw/vault-trigger' \; selec
 # '=yeehaw', not 'yeehaw': a bare -t target is a prefix pattern (rule 3), so
 # with no 'yeehaw' session and a 'yeehaw-scratch' present this would land the
 # user in the scratch session instead of the local ranch.
-bind-key -T yeehaw-remote C-q switch-client -t =yeehaw
+#
+# C-q means "home" everywhere: this machine's yeehaw session, window 0 (the
+# dashboard). The root binding covers local session windows and any other local
+# session; the remote-table binding is the same command for barn sessions, where
+# the root table is out of reach. select-window runs after switch-client so the
+# landing is the dashboard, not whichever window yeehaw last had selected.
+bind-key -n C-q switch-client -t =yeehaw \; select-window -t =yeehaw:0
+bind-key -T yeehaw-remote C-q switch-client -t =yeehaw \; select-window -t =yeehaw:0
 
 # Status bar styling (Yeehaw brand colors)
 set -g status-style "bg=#b8860b,fg=#1a1a1a"
 set -g status-left "#[bold] YEEHAW "
 set -g status-left-length 20
-set -g status-right " C-p: vault  C-y: dashboard "
+set -g status-right " C-p: vault  C-y: dashboard  C-q: home "
 set -g status-right-length 40
 
 # Window status format
@@ -1678,7 +1685,28 @@ mod tests {
         // into the scratch session instead of the local ranch. Same hazard the
         // rest of this feature exists to avoid.
         let binding = &remote_table_bindings()[0];
-        assert!(binding.ends_with("switch-client -t =yeehaw"), "{binding}");
+        assert!(binding.contains("switch-client -t =yeehaw "), "{binding}");
+        assert!(binding.ends_with("select-window -t =yeehaw:0"), "{binding}");
+    }
+
+    #[test]
+    fn c_q_goes_home_from_local_sessions_too() {
+        // C-q is "home" from anywhere, not only from a barn. In a local session
+        // window the client is in the root table, so without this binding C-q
+        // was a dead key there.
+        let config = generate_tmux_config();
+        let root: Vec<&str> = config
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("bind-key -n C-q "))
+            .collect();
+        assert_eq!(root.len(), 1, "{root:?}");
+        // Same command as the barn escape, so home is the same place either way.
+        let remote = &remote_table_bindings()[0];
+        assert_eq!(
+            root[0].trim_start_matches("bind-key -n C-q "),
+            remote.trim_start_matches(&format!("bind-key -T {} C-q ", REMOTE_KEY_TABLE)),
+        );
     }
 
     #[test]

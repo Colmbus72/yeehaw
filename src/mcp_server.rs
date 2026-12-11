@@ -147,6 +147,11 @@ struct CreateBarnParams {
     port: Option<u16>,
     /// Path to SSH private key
     identity_file: String,
+    /// Colour the dashboard draws this machine in: a hex code like "#5fc28a",
+    /// or one of sky, coral, green, violet, teal, pink, orange. "auto" (or "")
+    /// clears it, so the colour is picked from the barn's name. Syncs to every
+    /// machine.
+    color: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -161,6 +166,11 @@ struct UpdateBarnParams {
     port: Option<u16>,
     /// New SSH key path
     identity_file: Option<String>,
+    /// Colour the dashboard draws this machine in: a hex code like "#5fc28a",
+    /// or one of sky, coral, green, violet, teal, pink, orange. "auto" (or "")
+    /// clears it, so the colour is picked from the barn's name. Syncs to every
+    /// machine.
+    color: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -714,9 +724,14 @@ impl YeehawServer {
     async fn create_barn(&self, params: Parameters<CreateBarnParams>) -> Result<CallToolResult, McpError> {
         let p = params.0;
         if p.name == config::LOCAL_BARN_NAME { return err_text("Cannot create a barn named 'local'"); }
+        let color = match p.color.as_deref().map(crate::barn_color::normalize).transpose() {
+            Ok(c) => c.flatten(),
+            Err(e) => return err_text(&e),
+        };
         let mut barn = types::Barn {
             name: p.name, host: Some(p.host), user: Some(p.user),
             port: Some(p.port.unwrap_or(22)), identity_file: Some(p.identity_file),
+            color,
             ..Default::default()
         };
         match config::create_barn(&mut barn) {
@@ -725,7 +740,7 @@ impl YeehawServer {
         }
     }
 
-    #[tool(description = "Update an existing barn")]
+    #[tool(description = "Update an existing barn: host, user, port, SSH key, or the colour the dashboard draws it in")]
     async fn update_barn(&self, params: Parameters<UpdateBarnParams>) -> Result<CallToolResult, McpError> {
         let p = params.0;
         if p.name == config::LOCAL_BARN_NAME { return err_text("Cannot update the local barn"); }
@@ -737,6 +752,14 @@ impl YeehawServer {
         if let Some(user) = p.user { barn.user = Some(user); }
         if let Some(port) = p.port { barn.port = Some(port); }
         if let Some(key) = p.identity_file { barn.identity_file = Some(key); }
+        // Validated before anything is saved, so a bad colour leaves the other
+        // fields of this call unapplied too rather than half an update.
+        if let Some(input) = p.color.as_deref() {
+            match crate::barn_color::normalize(input) {
+                Ok(c) => barn.color = c,
+                Err(e) => return err_text(&e),
+            }
+        }
         match config::save_barn(&mut barn) {
             Ok(()) => ok_json(&barn),
             Err(e) => err_text(&format!("Failed: {}", e)),
@@ -2081,6 +2104,56 @@ mod tests {
         assert_eq!(loaded[0].summary.as_deref(), Some("the real one"));
     }
 
+    fn update_params(name: &str, color: Option<&str>) -> UpdateBarnParams {
+        UpdateBarnParams {
+            name: name.into(),
+            host: None,
+            user: None,
+            port: None,
+            identity_file: None,
+            color: color.map(Into::into),
+        }
+    }
+
+    /// A barn's colour set through MCP is stored normalized, and "auto" clears
+    /// it — the two things Claude will be asked to do with it.
+    #[test]
+    fn update_barn_sets_and_clears_a_colour() {
+        let _ranch = crate::testing::temp_ranch();
+        let server = YeehawServer::new();
+        let mut barn = types::Barn { name: "pi".into(), host: Some("10.0.0.2".into()), ..Default::default() };
+        config::save_barn(&mut barn).unwrap();
+        let load = || config::load_barns().into_iter().find(|b| b.name == "pi").unwrap();
+
+        let result = call_tool(server.update_barn(Parameters(update_params("pi", Some("Coral")))));
+        assert!(!is_error(&result), "{}", text_of(&result));
+        assert_eq!(load().color.as_deref(), Some("#e8735a"));
+
+        let result = call_tool(server.update_barn(Parameters(update_params("pi", None))));
+        assert!(!is_error(&result), "{}", text_of(&result));
+        assert_eq!(load().color.as_deref(), Some("#e8735a"), "omitting color must leave it alone");
+
+        let result = call_tool(server.update_barn(Parameters(update_params("pi", Some("auto")))));
+        assert!(!is_error(&result), "{}", text_of(&result));
+        assert_eq!(load().color, None);
+    }
+
+    #[test]
+    fn update_barn_refuses_a_colour_it_cannot_draw_and_changes_nothing() {
+        let _ranch = crate::testing::temp_ranch();
+        let server = YeehawServer::new();
+        let mut barn = types::Barn { name: "pi".into(), host: Some("10.0.0.2".into()), ..Default::default() };
+        config::save_barn(&mut barn).unwrap();
+
+        let mut params = update_params("pi", Some("chartreuse"));
+        params.host = Some("10.0.0.9".into());
+        let result = call_tool(server.update_barn(Parameters(params)));
+        assert!(is_error(&result), "{}", text_of(&result));
+        let loaded = config::load_barns().into_iter().find(|b| b.name == "pi").unwrap();
+        assert_eq!(loaded.color, None);
+        assert_eq!(loaded.host.as_deref(), Some("10.0.0.2"), "a refused call must not half-apply");
+    }
+
     /// The other four creators, each through its own tool. Every one writes its
     /// own file, so the guard on one proves nothing about the rest.
     #[test]
@@ -2105,6 +2178,7 @@ mod tests {
             user: "root".into(),
             port: None,
             identity_file: "/dev/null".into(),
+            color: None,
         })));
         assert!(is_error(&result), "create_barn must refuse: {}", text_of(&result));
         let reloaded = config::load_barns().into_iter().find(|b| b.name == "pi").unwrap();

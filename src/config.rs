@@ -625,6 +625,35 @@ pub fn this_barn_name() -> Option<String> {
     serde_yaml::from_str::<Config>(&content).ok()?.this_barn
 }
 
+/// What to call this machine on the dashboard: its barn name once adopted,
+/// otherwise its short hostname.
+///
+/// Not `local`. That spelling is right where it answers "here or elsewhere?"
+/// beside other barns; the dashboard title answers "which machine is this?",
+/// and every machine's dashboard saying `local` would answer nothing.
+pub fn this_machine_label() -> Option<String> {
+    this_barn_name().or_else(short_hostname)
+}
+
+/// The hostname up to its first dot (`imac.local` → `imac`), or `None` if the
+/// OS will not say. Read once per process: a redraw must not make a syscall
+/// for a value that does not change under a running TUI.
+fn short_hostname() -> Option<String> {
+    static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        let mut buf = [0u8; 256];
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+        if rc != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let full = String::from_utf8_lossy(&buf[..end]);
+        let short = full.split('.').next().unwrap_or("").trim();
+        (!short.is_empty()).then(|| short.to_string())
+    })
+    .clone()
+}
+
 /// Resolves a possibly-aliased barn name to the name stored in livestock records.
 ///
 /// `local` is the only alias, and it is a display name rather than stored data:

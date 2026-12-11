@@ -177,6 +177,9 @@ pub const SHAPES: [KindShape; 5] = [
             "source",
             "connection_type",
             "connection_config",
+            // Shared on purpose, like `Project.color`: the point of choosing a
+            // colour for a machine is that every machine draws it that way.
+            "color",
         ],
     },
     KindShape {
@@ -453,6 +456,7 @@ mod tests {
                 node: "pi".into(),
             }),
             connectable: Some(true),
+            color: Some("#5fc28a".into()),
             id: Some("3f0c1e8a-5f2b-4a55-9a3d-6d1c2b7e4f01".into()),
             created_at: Some("2026-08-01T10:00:00+00:00".into()),
             updated_at: Some("2026-09-01T10:00:00+00:00".into()),
