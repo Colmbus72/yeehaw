@@ -1263,14 +1263,13 @@ mod tests {
     /// lookup once used the former as the directory name and never found a log.
     #[test]
     fn a_runs_directory_is_found_from_any_form_of_its_start_time() {
-        let want = trail_run_dir_for("local", "publish", "2026-12-14T21-49-30");
         for started in [
             "2026-12-14T21:49:30.757455+00:00",
             "2026-12-14T21:49:30Z",
             "2026-12-14T14:49:30.1-07:00",
             "2026-12-14T21-49-30",
         ] {
-            assert_eq!(trail_run_dir_for_started("local", "publish", started), want, "{started}");
+            assert_eq!(run_dir_timestamp(started), "2026-12-14T21-49-30", "{started}");
         }
     }
 
