@@ -4,6 +4,7 @@ mod config;
 mod connect;
 mod cowpoke;
 mod cowpoke_tail;
+mod window_app;
 mod context;
 mod critters;
 mod crontab;
@@ -235,6 +236,10 @@ fn handle_subcommands(args: &[String]) -> bool {
         }
         Some("ranch") => {
             ranch_watch::handle_subcommand(args);
+            true
+        }
+        Some("window") => {
+            window_app::handle_subcommand(args);
             true
         }
         Some("connect") => {
