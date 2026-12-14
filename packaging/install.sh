@@ -88,6 +88,28 @@ dest="$INSTALL_DIR/$BIN"
 staged="$INSTALL_DIR/.${BIN}.new"
 cp "$extracted_bin" "$staged"
 chmod +x "$staged"
+
+# On macOS, run the new binary once *before* it takes the place of the old
+# one. The first launch of a new binary waits on a malware scan; at the real
+# path, everything that launches yeehaw in that moment (a running Yeehaw, other
+# barns reaching in) queues up behind it, and on macOS 12 that pile-up has
+# deadlocked the scanner until a reboot. At the staged path nothing else knows
+# about it, so the scan runs alone, and the result carries over the rename.
+if [ "$kernel" = "Darwin" ]; then
+  info "letting macOS check the new binary"
+  "$staged" window path >/dev/null 2>&1 </dev/null &
+  check=$!
+  waited=0
+  while kill -0 "$check" 2>/dev/null && [ "$waited" -lt 60 ]; do
+    sleep 1; waited=$((waited + 1))
+  done
+  if kill -0 "$check" 2>/dev/null; then
+    kill "$check" 2>/dev/null || true
+    rm -f "$staged"
+    err "macOS is still checking the new binary after 60s, so the old one was left in place. Restart the Mac and run the installer again."
+  fi
+fi
+
 mv -f "$staged" "$dest"
 
 # Remove the quarantine flag if the tarball came from a browser download path.
