@@ -95,6 +95,25 @@ pub fn read_signal(pane_id: &str) -> Option<SessionSignal> {
     Some(signal)
 }
 
+/// [`read_signal`] without the freshness check. A session sitting at its
+/// prompt writes nothing more, so for "is it waiting right now?" an old
+/// `waiting` is still the answer.
+pub(crate) fn read_signal_any_age(pane_id: &str) -> Option<SessionSignal> {
+    parse_signal(&fs::read_to_string(signal_file(pane_id)).ok()?)
+}
+
+/// Record a status for a pane the way the hook script would. Used when Yeehaw
+/// itself submits a prompt, so the next reader doesn't see a stale `waiting`
+/// in the moment before Claude's own `UserPromptSubmit` hook catches up.
+pub(crate) fn write_status(pane_id: &str, status: &str) -> std::io::Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    fs::create_dir_all(config::signals_dir())?;
+    fs::write(signal_file(pane_id), format!("{{\"status\":\"{}\",\"updated\":{}}}\n", status, now))
+}
+
 /// Get status icon for a session status
 pub fn get_status_icon(status: &SessionStatus) -> &'static str {
     match status {
