@@ -2,6 +2,7 @@ mod app;
 mod barn_color;
 mod config;
 mod connect;
+mod cowpoke;
 mod context;
 mod critters;
 mod crontab;
@@ -12,6 +13,7 @@ mod issues;
 mod jobs;
 mod mcp_server;
 mod migrate;
+mod ranch_watch;
 mod ranchhand_k8s;
 mod ranchhand_terraform;
 mod remote_grid;
@@ -84,6 +86,35 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn handle_cowpoke_subcommand(args: &[String]) {
+    let fail = |e: anyhow::Error| -> ! {
+        eprintln!("\x1b[31mError:\x1b[0m {}", e);
+        std::process::exit(1);
+    };
+    match args.get(2).map(|s| s.as_str()) {
+        Some("hire") => match args.get(3) {
+            Some(name) => match cowpoke::hire(name) {
+                Ok(idx) => println!("\x1b[32m✓\x1b[0m {} is on the job in window {}", name.trim(), idx),
+                Err(e) => fail(e),
+            },
+            None => fail(anyhow::anyhow!("usage: yeehaw cowpoke hire <name>")),
+        },
+        Some("start") => match cowpoke::ensure_running() {
+            Some(Ok(idx)) => println!("\x1b[32m✓\x1b[0m cowpoke running in window {}", idx),
+            Some(Err(e)) => fail(e),
+            None => fail(anyhow::anyhow!("no cowpoke hired on this barn: yeehaw cowpoke hire <name>")),
+        },
+        Some("status") | None => match cowpoke::hired() {
+            Some(c) => println!("{}", cowpoke::status_line(&c.name, cowpoke::find_window(&tmux::list_yeehaw_windows()))),
+            None => println!("no cowpoke"),
+        },
+        _ => {
+            eprintln!("Usage: yeehaw cowpoke <hire NAME|start|status>");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn handle_subcommands(args: &[String]) -> bool {
     match args.get(1).map(|s| s.as_str()) {
         Some("mcp-server") => {
@@ -118,6 +149,14 @@ fn handle_subcommands(args: &[String]) -> bool {
                 eprintln!("\x1b[31mError:\x1b[0m {}", e);
                 std::process::exit(1);
             }
+            true
+        }
+        Some("cowpoke") => {
+            handle_cowpoke_subcommand(args);
+            true
+        }
+        Some("ranch") => {
+            ranch_watch::handle_subcommand(args);
             true
         }
         Some("connect") => {

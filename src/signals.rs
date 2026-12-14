@@ -7,6 +7,10 @@ use crate::config;
 pub enum SessionStatus {
     Working,
     Waiting,
+    /// Blocked on a permission prompt: the human has to answer before
+    /// anything else happens. Set by the `permission_prompt` notification and
+    /// cleared by the PostToolUse that follows an approval.
+    Needs,
     Idle,
     Error,
 }
@@ -54,6 +58,7 @@ pub(crate) fn parse_signal(content: &str) -> Option<SessionSignal> {
     let status = match status_str {
         "working" => SessionStatus::Working,
         "waiting" => SessionStatus::Waiting,
+        "needs" => SessionStatus::Needs,
         "idle" => SessionStatus::Idle,
         "error" => SessionStatus::Error,
         _ => return None,
@@ -95,6 +100,7 @@ pub fn get_status_icon(status: &SessionStatus) -> &'static str {
     match status {
         SessionStatus::Working => "⠿",
         SessionStatus::Waiting => "◆",
+        SessionStatus::Needs => "▲",
         SessionStatus::Idle => "○",
         SessionStatus::Error => "✖",
     }
