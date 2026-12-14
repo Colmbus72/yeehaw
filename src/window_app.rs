@@ -107,6 +107,20 @@ pub fn install(version: &str) -> Result<PathBuf> {
 
     // Quit a running copy so the old one isn't left running from a deleted path.
     let _ = Command::new("osascript").args(["-e", "tell application id \"cool.yeehaw.ranch-window\" to quit"]).output();
+    // `quit` returns before the app has gone. Opening the new copy while the
+    // old one is still on its way out just reactivates the old one, which
+    // then exits, and nothing is left running.
+    for _ in 0..50 {
+        let running = Command::new("pgrep")
+            .args(["-f", "Ranch.app/Contents/MacOS/ranch-window"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !running {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 
     let dir = install_dir();
     std::fs::create_dir_all(&dir)?;
