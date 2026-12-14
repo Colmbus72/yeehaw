@@ -99,6 +99,8 @@ pub struct App {
     pub claude_splash_prompt: Option<String>,
     pub claude_splash_tools: Option<Vec<String>>,
     pub claude_splash_tick: Option<std::time::Instant>,
+    /// Idle ticks counted for the cowpoke's mail check.
+    pub mail_ticks: u32,
 }
 
 pub struct PendingEditor {
@@ -156,6 +158,7 @@ impl App {
             claude_splash_prompt: None,
             claude_splash_tools: None,
             claude_splash_tick: None,
+            mail_ticks: 0,
         }
     }
 
@@ -1010,6 +1013,13 @@ pub fn run(terminal: &mut DefaultTerminal) -> Result<()> {
 
             // Tick trail view animation
             app.trail_view.tick();
+
+            // Hand the cowpoke any mail its own hooks missed. Cheap when the
+            // inbox is empty: one directory read every 20 ticks (~5s).
+            app.mail_ticks = app.mail_ticks.wrapping_add(1);
+            if app.mail_ticks % 20 == 0 && !crate::cowpoke::pending().is_empty() {
+                let _ = crate::cowpoke::deliver();
+            }
         }
 
         if app.should_quit {

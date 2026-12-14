@@ -3,6 +3,7 @@ mod barn_color;
 mod config;
 mod connect;
 mod cowpoke;
+mod cowpoke_tail;
 mod context;
 mod critters;
 mod crontab;
@@ -86,6 +87,14 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn print_delivery(d: cowpoke::Delivery) {
+    match d {
+        cowpoke::Delivery::Delivered => println!("\x1b[32m✓\x1b[0m delivered"),
+        cowpoke::Delivery::Queued(why) => println!("queued: {}", why),
+        cowpoke::Delivery::Empty => println!("delivered"),
+    }
+}
+
 fn handle_cowpoke_subcommand(args: &[String]) {
     let fail = |e: anyhow::Error| -> ! {
         eprintln!("\x1b[31mError:\x1b[0m {}", e);
@@ -104,12 +113,81 @@ fn handle_cowpoke_subcommand(args: &[String]) {
             Some(Err(e)) => fail(e),
             None => fail(anyhow::anyhow!("no cowpoke hired on this barn: yeehaw cowpoke hire <name>")),
         },
+        Some("say") => {
+            let mut from = "alex".to_string();
+            let mut words: Vec<String> = Vec::new();
+            let mut rest = args[3..].iter();
+            while let Some(a) = rest.next() {
+                if a == "--from" {
+                    from = rest.next().cloned().unwrap_or_default();
+                } else if let Some(v) = a.strip_prefix("--from=") {
+                    from = v.to_string();
+                } else {
+                    words.push(a.clone());
+                }
+            }
+            let text = if words.is_empty() {
+                use std::io::{IsTerminal, Read};
+                let mut buf = String::new();
+                if !std::io::stdin().is_terminal() {
+                    let _ = std::io::stdin().read_to_string(&mut buf);
+                }
+                buf
+            } else {
+                words.join(" ")
+            };
+            match cowpoke::say(&from, &text) {
+                Ok(d) => print_delivery(d),
+                Err(e) => fail(e),
+            }
+        }
+        Some("tail") => {
+            let follow = args.iter().any(|a| a == "--follow" || a == "-f");
+            let lines = args
+                .iter()
+                .position(|a| a == "--lines" || a == "-n")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(50);
+            if let Err(e) = cowpoke_tail::tail(lines, follow) {
+                fail(e)
+            }
+        }
+        Some("answer") => match args.get(3).map(|s| s.as_str()) {
+            Some(a @ ("allow" | "deny")) => match cowpoke_tail::answer(a == "allow") {
+                Ok(()) => println!("\x1b[32m✓\x1b[0m answered {}", a),
+                Err(e) => fail(e),
+            },
+            _ => fail(anyhow::anyhow!("usage: yeehaw cowpoke answer allow|deny")),
+        },
+        Some("compact") => match cowpoke::compact() {
+            Ok(d) => print_delivery(d),
+            Err(e) => fail(e),
+        },
+        // Run by the cowpoke's own hooks when a turn ends; quiet unless it fails.
+        // `--later` hands off to a detached `--after N` and returns at once.
+        Some("deliver") => {
+            let flag = args.get(3).map(|s| s.as_str());
+            let result = match flag {
+                Some("--later") => cowpoke::deliver_later(),
+                Some("--after") => {
+                    let secs = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1);
+                    std::thread::sleep(std::time::Duration::from_secs(secs));
+                    cowpoke::deliver().map(|_| ())
+                }
+                _ => cowpoke::deliver().map(print_delivery),
+            };
+            if let Err(e) = result {
+                fail(e)
+            }
+        }
         Some("status") | None => match cowpoke::hired() {
             Some(c) => println!("{}", cowpoke::status_line(&c.name, cowpoke::find_window(&tmux::list_yeehaw_windows()))),
             None => println!("no cowpoke"),
         },
         _ => {
-            eprintln!("Usage: yeehaw cowpoke <hire NAME|start|status>");
+            eprintln!("Usage: yeehaw cowpoke <hire NAME|start|status|say [--from WHO] [TEXT]|tail --json [--lines N] [--follow]|answer allow|deny|compact|deliver>");
+            eprintln!("  say reads TEXT from stdin when none is given. WHO defaults to alex.");
             std::process::exit(1);
         }
     }

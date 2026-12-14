@@ -45,6 +45,16 @@ else
   printf '{"status":"%s","updated":%s}\n' "$STATUS" "$NOW" > "$SIGNAL_FILE"
 fi
 
+# The cowpoke's own turn just ended (or it just started): hand it the next
+# queued message. YEEHAW_COWPOKE is set only in the cowpoke's window and names
+# the yeehaw binary that launched it. `--later` detaches a delivery that waits
+# a beat, so Claude is back at its prompt before anything is typed and the
+# delivery outlives this hook.
+if [ -n "${YEEHAW_COWPOKE:-}" ] && { [ "$EVENT" = "Stop" ] || [ "$EVENT" = "SessionStart" ]; } \
+   && ls "$RANCH_DIR/cowpoke/inbox/"*.msg >/dev/null 2>&1; then
+  YEEHAW_HOME="$RANCH_DIR" "$YEEHAW_COWPOKE" cowpoke deliver --later </dev/null >/dev/null 2>&1
+fi
+
 [ -n "$EVENT" ] || exit 0
 
 # Claude sends the hook's input as JSON on stdin. Only short, known fields are
@@ -565,6 +575,58 @@ mod tests {
             assert!(out.status.success());
             assert!(crate::signals::read_signal("%7").is_some());
             assert!(!dir.join("events").exists());
+        });
+    }
+
+    /// Only the cowpoke's own window carries YEEHAW_COWPOKE. When its turn
+    /// ends with mail waiting, the hook runs that binary's `cowpoke deliver`
+    /// against the same ranch; with no mail, or in any other window, nothing.
+    #[test]
+    fn the_cowpokes_stop_hook_hands_over_queued_mail() {
+        crate::testing::with_temp_ranch(|ranch| {
+            crate::config::ensure_config_dirs();
+            let dir = ranch.dir.path();
+            let marker = dir.join("delivered");
+            let fake = dir.join("fake-yeehaw");
+            std::fs::write(&fake, format!("#!/bin/sh\necho \"$* $YEEHAW_HOME\" > '{}'\n", marker.display())).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let run = |event: &str, cowpoke: bool| {
+                let mut c = std::process::Command::new(super::hook_script_path());
+                c.args(["waiting", &dir.to_string_lossy(), event])
+                    .env("HOME", dir)
+                    .env("TMUX_PANE", "%9")
+                    .env_remove("YEEHAW_COWPOKE")
+                    .stdin(std::process::Stdio::null());
+                if cowpoke {
+                    c.env("YEEHAW_COWPOKE", &fake);
+                }
+                assert!(c.output().unwrap().status.success());
+            };
+            let wait = || {
+                for _ in 0..40 {
+                    if marker.exists() {
+                        return true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                false
+            };
+
+            run("Stop", true);
+            assert!(!wait(), "no mail, no delivery");
+
+            let inbox = dir.join("cowpoke/inbox");
+            std::fs::create_dir_all(&inbox).unwrap();
+            std::fs::write(inbox.join("1-1.msg"), "hi").unwrap();
+            run("Stop", false);
+            run("UserPromptSubmit", true);
+            assert!(!wait(), "only the cowpoke's own Stop or SessionStart delivers");
+
+            run("Stop", true);
+            assert!(wait(), "the cowpoke's Stop hook should deliver");
+            let got = std::fs::read_to_string(&marker).unwrap();
+            assert_eq!(got.trim(), format!("cowpoke deliver --later {}", dir.display()));
         });
     }
 
