@@ -42,6 +42,11 @@ case "$kernel" in
 esac
 
 machine="$(uname -m)"
+# A terminal running under Rosetta reports x86_64 on Apple silicon; install
+# the native build there anyway.
+if [ "$kernel" = "Darwin" ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = "1" ]; then
+  machine="arm64"
+fi
 case "$machine" in
   arm64|aarch64) arch_slug="aarch64" ;;
   x86_64|amd64)  arch_slug="x86_64" ;;
