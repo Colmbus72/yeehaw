@@ -659,12 +659,7 @@ impl TrailView {
 /// The runner names it from the same clock reading as `started_at`, in
 /// `%Y-%m-%dT%H-%M-%S`; this recovers that name from the RFC3339 timestamp.
 fn run_dir_for(run: &TrailRun) -> PathBuf {
-    let dir_timestamp = if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&run.started_at) {
-        dt.format("%Y-%m-%dT%H-%M-%S").to_string()
-    } else {
-        run.started_at.replace(':', "-")
-    };
-    config::trail_run_dir_for(&run.livestock, &run.trail, &dir_timestamp)
+    config::trail_run_dir_for_started(&run.livestock, &run.trail, &run.started_at)
 }
 
 fn step_status(status: &str, exit_code: Option<i32>) -> StepStatus {

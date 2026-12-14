@@ -11,11 +11,7 @@ pub fn load_runs(livestock_name: &str, trail_name: &str) -> Vec<TrailRun> {
 
 /// Get the run directory path for a specific trail run.
 pub fn run_dir_for(run: &TrailRun) -> PathBuf {
-    let timestamp = run.started_at
-        .replace(':', "-");
-    // Take just the date-time portion for the directory name
-    let ts_clean: String = timestamp.chars().take(19).collect();
-    config::trail_run_dir_for(&run.livestock, &run.trail, &ts_clean)
+    config::trail_run_dir_for_started(&run.livestock, &run.trail, &run.started_at)
 }
 
 /// Load the log content for a specific step of a trail run.
