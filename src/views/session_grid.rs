@@ -996,6 +996,7 @@ impl SessionGridView {
         };
         let (color, badge) = match status {
             _ if is_stale => (STALE_FG, "STALE"),
+            Some(SessionStatus::Needs) => (Color::Rgb(230, 90, 50), "NEEDS YOU"),
             Some(SessionStatus::Waiting) => (Color::Rgb(224, 168, 40), "WAITING"),
             Some(SessionStatus::Error) => (Color::Rgb(200, 70, 60), "ERROR"),
             Some(SessionStatus::Working) => (Color::Rgb(110, 170, 100), "working"),
@@ -1008,7 +1009,7 @@ impl SessionGridView {
         let needs_attention = !is_stale
             && matches!(
                 status,
-                Some(SessionStatus::Waiting) | Some(SessionStatus::Error)
+                Some(SessionStatus::Waiting) | Some(SessionStatus::Needs) | Some(SessionStatus::Error)
             );
 
         let number = if slot < MAX_NUMBERED {

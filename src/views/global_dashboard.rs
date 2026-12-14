@@ -40,9 +40,13 @@ enum InputMode {
     NewWormName,
     NewWormCommand,
     NewWormSchedule,
+    HireCowpokeName,
 }
 
 pub struct GlobalDashboard {
+    /// This barn's cowpoke, if hired. Set by the app from config; the window
+    /// and its status are read from `windows` at render time.
+    pub cowpoke_name: Option<String>,
     focused_panel: FocusedPanel,
     projects_state: ListState,
     barns_state: ListState,
@@ -90,6 +94,7 @@ impl GlobalDashboard {
             new_worm_name: String::new(),
             new_worm_command: String::new(),
             filter: ListFilter::new(),
+            cowpoke_name: None,
         }
     }
 
@@ -239,6 +244,16 @@ impl GlobalDashboard {
                 FocusedPanel::Worms => FocusedPanel::Barns,
             };
             return DashboardAction::None;
+        }
+
+        // `@`, from any panel: the cowpoke. Hire one if there's none.
+        if key == KeyCode::Char('@') && !typing {
+            if self.cowpoke_name.is_none() {
+                self.input_mode = InputMode::HireCowpokeName;
+                self.text_input = TextInput::new("");
+                return DashboardAction::None;
+            }
+            return DashboardAction::OpenCowpoke;
         }
 
         // 'n' key to create new item in focused panel
@@ -455,10 +470,33 @@ impl GlobalDashboard {
                 self.reset_forms();
                 return DashboardAction::CreateWorm(name, command, schedule);
             }
+            InputMode::HireCowpokeName => {
+                if !value.is_empty() {
+                    self.reset_forms();
+                    return DashboardAction::HireCowpoke(value);
+                }
+            }
             InputMode::Normal => {}
         }
 
         DashboardAction::None
+    }
+
+    /// Right end of the title row: the cowpoke's name and state, or how to
+    /// hire one.
+    fn render_cowpoke_status(&self, frame: &mut Frame, area: Rect, windows: &[TmuxWindow]) {
+        let line = match &self.cowpoke_name {
+            Some(name) => Line::from(vec![
+                Span::styled(
+                    crate::cowpoke::status_line(name, crate::cowpoke::find_window(windows)),
+                    Style::default().fg(Color::Rgb(185, 150, 215)),
+                ),
+                Span::styled("  @ ", Style::default().fg(Color::DarkGray)),
+            ]),
+            None => Line::from(Span::styled("no cowpoke · @ to hire ", Style::default().fg(Color::DarkGray))),
+        };
+        let row = Rect { height: area.height.min(1), ..area };
+        frame.render_widget(Paragraph::new(line).alignment(Alignment::Right), row);
     }
 
     pub fn render(
@@ -494,6 +532,7 @@ impl GlobalDashboard {
             (name, crate::barn_color::resolve(name, set))
         });
         header::render_compact_header(frame, chunks[0], "YEEHAW", machine);
+        self.render_cowpoke_status(frame, chunks[0], windows);
 
         // If in input mode, render the form overlay
         if self.input_mode != InputMode::Normal {
@@ -604,6 +643,7 @@ impl GlobalDashboard {
             InputMode::NewWormName => ("New Worm", "Name:", "Step 1/3"),
             InputMode::NewWormCommand => ("New Worm", "Command:", "Step 2/3"),
             InputMode::NewWormSchedule => ("New Worm", "Schedule (cron):", "Step 3/3"),
+            InputMode::HireCowpokeName => ("Hire a cowpoke", "Name:", "this barn's own Claude session"),
             InputMode::Normal => return,
         };
 
@@ -1021,6 +1061,7 @@ fn remote_status_word(frame: &RemoteFrame, w: &TmuxWindow) -> Option<&'static st
     Some(match frame.fresh_signal(&w.pane_id)?.status {
         signals::SessionStatus::Working => "working",
         signals::SessionStatus::Waiting => "waiting for input",
+        signals::SessionStatus::Needs => "needs you",
         signals::SessionStatus::Idle => "idle",
         signals::SessionStatus::Error => "error",
     })

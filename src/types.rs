@@ -108,6 +108,15 @@ pub struct Config {
     /// machine is still the synthetic `local` barn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub this_barn: Option<String>,
+    /// This barn's cowpoke, once hired. Per machine, like `this_barn`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cowpoke: Option<CowpokeConfig>,
+}
+
+/// A barn's cowpoke: its long-running Claude session. See `crate::cowpoke`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CowpokeConfig {
+    pub name: String,
 }
 
 impl Default for Config {
@@ -121,6 +130,7 @@ impl Default for Config {
             claude: ClaudeConfig::default(),
             tmux: TmuxConfig::default(),
             this_barn: None,
+            cowpoke: None,
         }
     }
 }

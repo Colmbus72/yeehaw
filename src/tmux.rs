@@ -39,6 +39,7 @@ pub enum SessionStatus {
     Working,
     Idle,
     Waiting,
+    Needs,
     Error,
 }
 
@@ -706,6 +707,16 @@ pub fn update_status_bar(project_name: Option<&str>) {
         .output();
 }
 
+/// [`set_window_type`] for other modules that open their own windows.
+pub(crate) fn set_window_type_pub(window_index: u32, window_type: &str) {
+    set_window_type(window_index, window_type)
+}
+
+/// Window types that run Claude Code and so report status through hooks.
+pub(crate) fn is_claude_type(window_type: &str) -> bool {
+    window_type == "claude" || window_type == crate::cowpoke::WINDOW_TYPE
+}
+
 fn set_window_type(window_index: u32, window_type: &str) {
     set_window_option(window_index, "@yeehaw_type", window_type);
 }
@@ -1178,7 +1189,7 @@ fn is_claude_working(pane_title: &str) -> bool {
 }
 
 pub fn get_window_status(window: &TmuxWindow) -> WindowStatusInfo {
-    let is_claude = window.window_type == "claude";
+    let is_claude = is_claude_type(&window.window_type);
     let relative_time = format_relative_time(window.window_activity);
 
     // Claude sessions - check signals first
@@ -1189,6 +1200,7 @@ pub fn get_window_status(window: &TmuxWindow) -> WindowStatusInfo {
             let status = match signal.status {
                 crate::signals::SessionStatus::Working => SessionStatus::Working,
                 crate::signals::SessionStatus::Waiting => SessionStatus::Waiting,
+                crate::signals::SessionStatus::Needs => SessionStatus::Needs,
                 crate::signals::SessionStatus::Idle => SessionStatus::Idle,
                 crate::signals::SessionStatus::Error => SessionStatus::Error,
             };
@@ -1198,6 +1210,7 @@ pub fn get_window_status(window: &TmuxWindow) -> WindowStatusInfo {
                 match signal.status {
                     crate::signals::SessionStatus::Working => "working".to_string(),
                     crate::signals::SessionStatus::Waiting => "waiting for input".to_string(),
+                    crate::signals::SessionStatus::Needs => "needs you".to_string(),
                     crate::signals::SessionStatus::Idle => "idle".to_string(),
                     crate::signals::SessionStatus::Error => "error".to_string(),
                 }

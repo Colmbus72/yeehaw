@@ -573,6 +573,16 @@ fn quit_teardown(
 pub fn run(terminal: &mut DefaultTerminal) -> Result<()> {
     let mut app = App::new();
 
+    // A hired cowpoke is always on: wake it if the machine restarted or its
+    // window was closed. It resumes its last conversation.
+    if let Some(c) = crate::cowpoke::hired() {
+        app.global_dashboard.cowpoke_name = Some(c.name);
+        if let Some(Err(e)) = crate::cowpoke::ensure_running() {
+            app.error = Some(format!("Couldn't start the cowpoke: {}", e));
+        }
+        app.refresh_windows();
+    }
+
     // Start file watcher
     let watch_rx = watcher::start_watcher(&config::yeehaw_dir());
 
@@ -1099,6 +1109,19 @@ fn apply_dashboard_action(app: &mut App, action: DashboardAction) {
         DashboardAction::SelectWindow(window_index) => {
             tmux::switch_to_window(window_index);
         }
+        DashboardAction::OpenCowpoke => match crate::cowpoke::ensure_running() {
+            Some(Ok(idx)) => tmux::switch_to_window(idx),
+            Some(Err(e)) => app.error = Some(format!("Couldn't start the cowpoke: {}", e)),
+            None => app.global_dashboard.cowpoke_name = None,
+        },
+        DashboardAction::HireCowpoke(name) => match crate::cowpoke::hire(&name) {
+            Ok(idx) => {
+                app.global_dashboard.cowpoke_name = Some(name.trim().to_string());
+                app.refresh_windows();
+                tmux::switch_to_window(idx);
+            }
+            Err(e) => app.error = Some(format!("Couldn't hire a cowpoke: {}", e)),
+        },
         DashboardAction::JumpToBarnSession { barn, window_index } => {
             // `jump_to_cell`, the same route a letter on the grid takes: it is
             // the one place that knows a barn deleted out from under a
@@ -2363,6 +2386,10 @@ pub enum DashboardAction {
     RequestDeleteProject(usize),
     RequestDeleteBarn(usize),
     RequestDeleteWorm(usize),
+    /// `@` with a cowpoke hired: start it if it's asleep, then switch to it.
+    OpenCowpoke,
+    /// The hire form was submitted with this name.
+    HireCowpoke(String),
 }
 
 pub enum ProjectAction {
@@ -2617,6 +2644,7 @@ fn get_bottom_bar_items(view: &AppView) -> Vec<(&'static str, &'static str)> {
     match view {
         AppView::Global => vec![
             ("v", "visualizer"),
+            ("@", "cowpoke"),
             ("C-s", "sync"),
             ("q", "detach"),
             ("Q", "quit"),

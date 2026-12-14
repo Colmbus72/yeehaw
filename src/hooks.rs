@@ -11,7 +11,14 @@ const SKILL_BYTES: &[u8] = include_bytes!("../skills/yeehaw-project-setup.skill"
 const HOOK_SCRIPT_NAME: &str = "claude-hook";
 
 const HOOK_SCRIPT_CONTENT: &str = r#"#!/bin/bash
-# Yeehaw Claude Hook - writes session status for the CLI to read
+# Yeehaw Claude Hook - writes session status for the CLI to read, and appends
+# one line per event to the ranch's event log for `yeehaw ranch watch`.
+#
+#   claude-hook STATUS [RANCH_DIR] [EVENT]
+#
+# EVENT is the Claude Code hook name. Sessions launched before the event log
+# existed pass only two arguments; they keep writing their signal and simply
+# log nothing.
 STATUS="$1"
 # Which ranch to report into, most specific first. $2 is what sessions Yeehaw
 # launches pass: the hook runs in the tmux *server's* environment, which is not
@@ -19,14 +26,50 @@ STATUS="$1"
 # reliably survive the trip and the launcher writes the answer into the command.
 # The env var and the $HOME default are for sessions started by hand.
 RANCH_DIR="${2:-${YEEHAW_HOME:-$HOME/.yeehaw}}"
+EVENT="${3:-}"
 PANE_ID="${TMUX_PANE:-unknown}"
 SIGNAL_DIR="$RANCH_DIR/session-signals"
 SIGNAL_FILE="$SIGNAL_DIR/${PANE_ID//[^a-zA-Z0-9]/_}.json"
+NOW=$(date +%s)
+
+# PostToolUse fires after every tool call. It only means something when it ends
+# a wait on a permission prompt, so anything else leaves no trace.
+if [ "$EVENT" = "PostToolUse" ]; then
+  grep -q '"needs"' "$SIGNAL_FILE" 2>/dev/null || exit 0
+fi
 
 mkdir -p "$SIGNAL_DIR"
-cat > "$SIGNAL_FILE" << EOF
-{"status":"$STATUS","updated":$(date +%s)}
-EOF
+if [ "$STATUS" = "ended" ]; then
+  rm -f "$SIGNAL_FILE"
+else
+  printf '{"status":"%s","updated":%s}\n' "$STATUS" "$NOW" > "$SIGNAL_FILE"
+fi
+
+[ -n "$EVENT" ] || exit 0
+
+# Claude sends the hook's input as JSON on stdin. Only short, known fields are
+# kept: never the prompt, never a tool's input. tool_name, cwd and session_id
+# all sit near the start of the object, so the first 4KB is enough.
+INPUT=""
+if [ ! -t 0 ]; then
+  INPUT=$(head -c 4096 2>/dev/null)
+fi
+field() {
+  printf '%s' "$INPUT" | grep -o "\"$1\" *: *\"[^\"]*\"" | head -n 1 \
+    | sed -e 's/^[^:]*: *"//' -e 's/"$//' -e 's/\\*$//'
+}
+LINE="{\"v\":1,\"t\":$NOW,\"pane\":\"$PANE_ID\",\"event\":\"$EVENT\",\"status\":\"$STATUS\""
+TOOL=$(field tool_name)
+CWD=$(field cwd)
+SID=$(field session_id)
+[ -n "$TOOL" ] && LINE="$LINE,\"tool\":\"$TOOL\""
+[ -n "$CWD" ] && LINE="$LINE,\"cwd\":\"$CWD\""
+[ -n "$SID" ] && LINE="$LINE,\"session\":\"$SID\""
+
+EVENTS_DIR="$RANCH_DIR/events"
+mkdir -p "$EVENTS_DIR"
+# One short line per append: O_APPEND keeps concurrent hooks from interleaving.
+printf '%s}\n' "$LINE" >> "$EVENTS_DIR/$(date +%Y-%m-%d).jsonl"
 "#;
 
 pub fn hooks_dir() -> PathBuf {
@@ -78,15 +121,17 @@ pub fn hook_script_exists() -> bool {
 /// non-interactive mode, so the malformed config cost nothing at startup and
 /// simply never fired. That is why the dashboard's working/waiting display
 /// looked like a feature nobody had finished rather than a broken one.
-fn hook_command(status: &str) -> serde_json::Value {
-    // Both values are interpolated into a string a shell runs, so both are
+fn hook_command(status: &str, event: &str) -> serde_json::Value {
+    // Both paths are interpolated into a string a shell runs, so both are
     // quoted: a home directory with a space in it would otherwise arrive as two
-    // arguments and the ranch would be read as a status.
+    // arguments and the ranch would be read as a status. `status` and `event`
+    // are fixed identifiers from this module.
     let command = format!(
-        "{} {} {}",
+        "{} {} {} {}",
         crate::tmux::single_quote(&hook_script_path().to_string_lossy()),
         status,
         crate::tmux::single_quote(&config::yeehaw_dir().to_string_lossy()),
+        event,
     );
     serde_json::json!({ "type": "command", "command": command })
 }
@@ -98,23 +143,49 @@ fn hook_command(status: &str) -> serde_json::Value {
 pub fn get_claude_hooks_config() -> serde_json::Value {
     serde_json::json!({
         "hooks": {
+            // No matcher: every way a session starts (startup, resume, clear,
+            // compact) leaves it waiting for a prompt.
+            "SessionStart": [{
+                "hooks": [hook_command("waiting", "SessionStart")],
+            }],
+            "UserPromptSubmit": [{
+                "hooks": [hook_command("working", "UserPromptSubmit")],
+            }],
             // `*` is the match-everything matcher for a tool event: any tool
             // call means the session is doing something.
             "PreToolUse": [{
                 "matcher": "*",
-                "hooks": [hook_command("working")],
+                "hooks": [hook_command("working", "PreToolUse")],
             }],
+            // The only event that follows an approved permission prompt. The
+            // script ignores it unless the session is sitting at "needs", so
+            // it costs one `grep` per tool call and writes nothing otherwise.
+            "PostToolUse": [{
+                "matcher": "*",
+                "hooks": [hook_command("working", "PostToolUse")],
+            }],
+            // Notification takes a matcher keyed on the notification kind.
+            // `permission_prompt` is Claude asking to run something, which used
+            // to read as "working" because PreToolUse had fired just before.
+            // `idle_prompt` means the turn is over and it wants a prompt.
+            "Notification": [
+                {
+                    "matcher": "permission_prompt",
+                    "hooks": [hook_command("needs", "Notification")],
+                },
+                {
+                    "matcher": "idle_prompt",
+                    "hooks": [hook_command("waiting", "Notification")],
+                },
+            ],
             // Deliberately no `matcher`. Stop is one of the events that takes
             // none — it fires once, when the turn ends, and there is nothing to
             // discriminate on.
             "Stop": [{
-                "hooks": [hook_command("waiting")],
+                "hooks": [hook_command("waiting", "Stop")],
             }],
-            // Notification *does* take a matcher, keyed on the notification
-            // kind; `idle_prompt` is the one that means "waiting on the human".
-            "Notification": [{
-                "matcher": "idle_prompt",
-                "hooks": [hook_command("waiting")],
+            "SessionEnd": [{
+                "hooks": [hook_command("ended", "SessionEnd")],
             }],
         }
     })
@@ -257,10 +328,10 @@ mod tests {
         });
     }
 
-    /// `Stop` is one of the events that takes no matcher at all. The three
-    /// events used here are the ones the dashboard's working/waiting display
-    /// is built on, so if one were renamed out from under us the status would
-    /// go quiet without anything failing.
+    /// `Stop` is one of the events that takes no matcher at all. These events
+    /// are what the dashboard's status and the event log are built on, so if
+    /// one were renamed out from under us the status would go quiet without
+    /// anything failing.
     #[test]
     fn the_events_are_the_ones_claude_code_emits() {
         crate::testing::with_temp_ranch(|_| {
@@ -269,14 +340,49 @@ mod tests {
 
             let mut names: Vec<&str> = events.keys().map(|k| k.as_str()).collect();
             names.sort_unstable();
-            assert_eq!(names, ["Notification", "PreToolUse", "Stop"]);
+            assert_eq!(
+                names,
+                [
+                    "Notification",
+                    "PostToolUse",
+                    "PreToolUse",
+                    "SessionEnd",
+                    "SessionStart",
+                    "Stop",
+                    "UserPromptSubmit",
+                ]
+            );
 
             assert_eq!(events["PreToolUse"][0]["matcher"].as_str(), Some("*"));
-            assert_eq!(events["Notification"][0]["matcher"].as_str(), Some("idle_prompt"));
-            assert!(
-                events["Stop"][0].get("matcher").is_none(),
-                "Stop takes no matcher",
-            );
+            assert_eq!(events["PostToolUse"][0]["matcher"].as_str(), Some("*"));
+            let matchers: Vec<&str> = events["Notification"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|e| e["matcher"].as_str())
+                .collect();
+            assert_eq!(matchers, ["permission_prompt", "idle_prompt"]);
+            for event in ["Stop", "SessionStart", "SessionEnd", "UserPromptSubmit"] {
+                assert!(events[event][0].get("matcher").is_none(), "{event} takes no matcher");
+            }
+        });
+    }
+
+    /// A permission prompt is the one moment a session is blocked on the
+    /// human, and it has to be told apart from an ordinary end of turn.
+    #[test]
+    fn a_permission_prompt_reports_needs_and_an_idle_prompt_reports_waiting() {
+        crate::testing::with_temp_ranch(|_| {
+            let config = super::get_claude_hooks_config();
+            for entry in config["hooks"]["Notification"].as_array().unwrap() {
+                let command = entry["hooks"][0]["command"].as_str().unwrap();
+                let status = command.split(' ').nth(1).unwrap();
+                match entry["matcher"].as_str().unwrap() {
+                    "permission_prompt" => assert_eq!(status, "needs"),
+                    "idle_prompt" => assert_eq!(status, "waiting"),
+                    other => panic!("unexpected matcher {other}"),
+                }
+            }
         });
     }
 
@@ -296,7 +402,7 @@ mod tests {
                 .to_string();
 
             let expected = format!(
-                "{} waiting {}",
+                "{} waiting {} Stop",
                 crate::tmux::single_quote(&super::hook_script_path().to_string_lossy()),
                 crate::tmux::single_quote(&ranch.dir.path().to_string_lossy()),
             );
@@ -330,6 +436,135 @@ mod tests {
             let signal = crate::signals::read_signal("%7")
                 .expect("the dashboard should be able to read the signal just written");
             assert_eq!(signal.status, crate::signals::SessionStatus::Working);
+        });
+    }
+
+    fn run_hook(ranch_dir: &std::path::Path, status: &str, event: &str, stdin: &str) {
+        use std::io::Write;
+        let mut child = std::process::Command::new(super::hook_script_path())
+            .args([status, &ranch_dir.to_string_lossy(), event])
+            .env("HOME", ranch_dir)
+            .env_remove("YEEHAW_HOME")
+            .env("TMUX_PANE", "%7")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("the installed hook should be runnable");
+        child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    fn event_lines(ranch_dir: &std::path::Path) -> Vec<serde_json::Value> {
+        let dir = ranch_dir.join("events");
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            for line in std::fs::read_to_string(entry.path()).unwrap().lines() {
+                out.push(serde_json::from_str(line).unwrap_or_else(|e| panic!("bad line {line}: {e}")));
+            }
+        }
+        out
+    }
+
+    /// The event log is what `ranch watch` and the window read. Each line has
+    /// to parse on its own, carry the pane and the tool, and never carry the
+    /// prompt — the hook's stdin holds it, and the log is not the place for it.
+    #[test]
+    fn a_hook_appends_one_parseable_line_without_the_prompt() {
+        crate::testing::with_temp_ranch(|ranch| {
+            crate::config::ensure_config_dirs();
+            let dir = ranch.dir.path();
+            run_hook(
+                dir,
+                "working",
+                "UserPromptSubmit",
+                r#"{"session_id":"abc-123","cwd":"/tmp/proj","prompt":"my secret plan"}"#,
+            );
+            run_hook(
+                dir,
+                "working",
+                "PreToolUse",
+                r#"{"session_id":"abc-123","cwd":"/tmp/proj","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
+            );
+
+            let lines = event_lines(dir);
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert_eq!(lines[0]["event"], "UserPromptSubmit");
+            assert_eq!(lines[0]["pane"], "%7");
+            assert_eq!(lines[0]["session"], "abc-123");
+            assert_eq!(lines[0]["cwd"], "/tmp/proj");
+            assert_eq!(lines[1]["tool"], "Bash");
+            let raw = std::fs::read_dir(dir.join("events"))
+                .unwrap()
+                .flatten()
+                .map(|e| std::fs::read_to_string(e.path()).unwrap())
+                .collect::<String>();
+            assert!(!raw.contains("secret"), "the prompt leaked into the log");
+            assert!(!raw.contains("\"command\""), "tool input leaked into the log");
+        });
+    }
+
+    /// PostToolUse fires after every tool call. It only clears a permission
+    /// wait; otherwise it must not touch the signal or the log.
+    #[test]
+    fn post_tool_use_only_counts_after_a_permission_prompt() {
+        crate::testing::with_temp_ranch(|ranch| {
+            crate::config::ensure_config_dirs();
+            let dir = ranch.dir.path();
+
+            run_hook(dir, "working", "PostToolUse", "{}");
+            assert!(event_lines(dir).is_empty(), "an ordinary PostToolUse was logged");
+
+            run_hook(dir, "needs", "Notification", "{}");
+            assert_eq!(
+                crate::signals::read_signal("%7").unwrap().status,
+                crate::signals::SessionStatus::Needs,
+            );
+
+            run_hook(dir, "working", "PostToolUse", "{}");
+            assert_eq!(
+                crate::signals::read_signal("%7").unwrap().status,
+                crate::signals::SessionStatus::Working,
+                "approving the prompt should put the session back to work",
+            );
+            assert_eq!(event_lines(dir).len(), 2);
+        });
+    }
+
+    /// A session that ends takes its signal with it, so the dashboard stops
+    /// reporting a status for a pane that no longer runs claude.
+    #[test]
+    fn session_end_removes_the_signal_and_logs_the_end() {
+        crate::testing::with_temp_ranch(|ranch| {
+            crate::config::ensure_config_dirs();
+            let dir = ranch.dir.path();
+            run_hook(dir, "waiting", "SessionStart", "{}");
+            assert!(crate::signals::read_signal("%7").is_some());
+            run_hook(dir, "ended", "SessionEnd", "{}");
+            assert!(crate::signals::read_signal("%7").is_none());
+            let events: Vec<String> = event_lines(dir)
+                .iter()
+                .map(|l| l["event"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(events, ["SessionStart", "SessionEnd"]);
+        });
+    }
+
+    /// Sessions launched by an older Yeehaw pass two arguments. They must keep
+    /// working exactly as before: a signal, and no log.
+    #[test]
+    fn a_two_argument_call_still_writes_a_signal_and_no_log() {
+        crate::testing::with_temp_ranch(|ranch| {
+            crate::config::ensure_config_dirs();
+            let dir = ranch.dir.path();
+            let out = std::process::Command::new(super::hook_script_path())
+                .args(["waiting", &dir.to_string_lossy()])
+                .env("HOME", dir)
+                .env("TMUX_PANE", "%7")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            assert!(crate::signals::read_signal("%7").is_some());
+            assert!(!dir.join("events").exists());
         });
     }
 
