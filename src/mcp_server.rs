@@ -1636,7 +1636,7 @@ impl YeehawServer {
     #[tool(description = "Get details of a specific trail run (step statuses, timing, exit codes)")]
     async fn get_trail_run(&self, params: Parameters<GetTrailRunParams>) -> Result<CallToolResult, McpError> {
         let p = params.0;
-        let run_dir = config::trail_run_dir_for(&p.livestock, &p.trail, &p.run_timestamp);
+        let run_dir = config::trail_run_dir_for_started(&p.livestock, &p.trail, &p.run_timestamp);
         let run_path = run_dir.join("run.json");
         match std::fs::read_to_string(&run_path) {
             Ok(content) => {
@@ -1653,7 +1653,7 @@ impl YeehawServer {
     #[tool(description = "Read stdout/stderr log for a specific step in a trail run")]
     async fn read_trail_step_log(&self, params: Parameters<ReadTrailStepLogParams>) -> Result<CallToolResult, McpError> {
         let p = params.0;
-        let run_dir = config::trail_run_dir_for(&p.livestock, &p.trail, &p.run_timestamp);
+        let run_dir = config::trail_run_dir_for_started(&p.livestock, &p.trail, &p.run_timestamp);
         match config::load_trail_step_log(&run_dir, p.step) {
             Some(log) => ok_text(&log),
             None => err_text(&format!(
