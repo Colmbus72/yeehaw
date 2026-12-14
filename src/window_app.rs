@@ -106,10 +106,13 @@ pub fn install(version: &str) -> Result<PathBuf> {
     }
 
     // Quit a running copy so the old one isn't left running from a deleted path.
-    let _ = Command::new("osascript").args(["-e", "tell application id \"cool.yeehaw.ranch-window\" to quit"]).output();
-    // `quit` returns before the app has gone. Opening the new copy while the
-    // old one is still on its way out just reactivates the old one, which
-    // then exits, and nothing is left running.
+    // A signal, not AppleScript: `tell application … to quit` from a terminal
+    // needs the Automation permission, and the first time it waits on a
+    // macOS consent dialog (up to two minutes with nobody at the screen).
+    let _ = Command::new("pkill").args(["-TERM", "-f", "Ranch.app/Contents/MacOS/ranch-window"]).output();
+    // The process takes a moment to go. Opening the new copy while the old one
+    // is still on its way out just reactivates the old one, which then exits,
+    // and nothing is left running.
     for _ in 0..50 {
         let running = Command::new("pgrep")
             .args(["-f", "Ranch.app/Contents/MacOS/ranch-window"])
