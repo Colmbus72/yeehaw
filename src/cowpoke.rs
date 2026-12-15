@@ -316,6 +316,44 @@ fn queue(body: &str, raw: bool) -> Result<PathBuf> {
 }
 
 /// Send the cowpoke a message from `from`. Starts the cowpoke if it's asleep.
+// A photo from the phone. The phone's key can't open SFTP (the gate only runs
+// yeehaw commands), so the photo arrives as the bytes of one `cowpoke upload`.
+// The app can't close the channel's input, so it says up front how many bytes
+// to read.
+
+/// The largest photo `cowpoke upload` takes. The app sends JPEGs of a few
+/// hundred KB.
+pub const UPLOAD_MAX: usize = 20 * 1024 * 1024;
+
+pub fn uploads_dir() -> PathBuf {
+    dir().join("uploads")
+}
+
+/// A plain image file name: no folders, no leading dot, nothing a shell or a
+/// path would read specially.
+pub fn valid_upload_name(name: &str) -> bool {
+    let ext_ok = [".jpg", ".jpeg", ".png", ".heic"].iter().any(|e| name.ends_with(e));
+    (2..=80).contains(&name.len())
+        && ext_ok
+        && !name.starts_with('.')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+/// Reads exactly `size` bytes into `dir/name` and returns its path. A short
+/// read leaves no file behind.
+pub fn save_upload(dir: &Path, name: &str, size: usize, input: &mut impl std::io::Read) -> Result<PathBuf> {
+    anyhow::ensure!(valid_upload_name(name), "not a photo name: {name}");
+    anyhow::ensure!(size <= UPLOAD_MAX, "photo too big: {size} bytes");
+    let mut bytes = vec![0u8; size];
+    input.read_exact(&mut bytes).context("the photo arrived short")?;
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(name);
+    let tmp = dir.join(format!(".{name}.part"));
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
 pub fn say(from: &str, text: &str) -> Result<Delivery> {
     anyhow::ensure!(hired().is_some(), "no cowpoke hired on this barn: yeehaw cowpoke hire <name>");
     anyhow::ensure!(valid_from(from), "--from may only hold letters, digits, spaces and @:._-()");
@@ -486,6 +524,34 @@ pub fn ensure_compact_worm() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_upload_takes_exactly_the_bytes_announced() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut input: &[u8] = b"JPEGDATA and then nothing else";
+        let path = save_upload(dir.path(), "a-1.jpg", 8, &mut input).unwrap();
+        assert_eq!(path, dir.path().join("a-1.jpg"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"JPEGDATA");
+    }
+
+    #[test]
+    fn a_short_upload_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut input: &[u8] = b"JPEG";
+        assert!(save_upload(dir.path(), "a-1.jpg", 8, &mut input).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn upload_names_are_plain_image_files() {
+        for ok in ["2026-12-15-131200-1.jpg", "a.jpeg", "b_2.png", "c.heic"] {
+            assert!(valid_upload_name(ok), "{ok}");
+        }
+        for bad in ["", ".jpg", "../a.jpg", "a/b.jpg", "a.sh", "a b.jpg", "a.jpg\n", &format!("{}.jpg", "x".repeat(80))] {
+            assert!(!valid_upload_name(bad), "{bad}");
+        }
+    }
+
     use super::*;
 
     /// The brief goes through a shell. A name or barn with a quote in it must

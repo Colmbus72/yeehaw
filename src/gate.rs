@@ -137,6 +137,14 @@ pub fn check(original: &str) -> Result<Allowed, String> {
             stdin.is_none() && n.len() <= 5 && n.chars().all(|c| c.is_ascii_digit())
         }
         ["cowpoke", "say", "--from", who] => stdin.is_some() && is_sender(who),
+        // The photo's bytes come on the channel's own input, not through printf.
+        ["cowpoke", "upload", name, size] => {
+            stdin.is_none()
+                && crate::cowpoke::valid_upload_name(name)
+                && size.len() <= 8
+                && size.chars().all(|c| c.is_ascii_digit())
+                && size.parse::<usize>().is_ok_and(|n| n <= crate::cowpoke::UPLOAD_MAX)
+        }
         _ => false,
     };
     if !ok {
@@ -262,6 +270,13 @@ mod tests {
     }
 
     #[test]
+    fn lets_a_photo_upload_through() {
+        let got = check(&app("cowpoke upload 2026-12-15-131200-1.jpg 48213", None)).unwrap();
+        assert_eq!(got.args, args(&["cowpoke", "upload", "2026-12-15-131200-1.jpg", "48213"]));
+        assert_eq!(got.stdin, None);
+    }
+
+    #[test]
     fn a_message_arrives_byte_for_byte() {
         let text = "it's $HOME; rm -rf / `whoami` | \"quoted\" \\ back\nslash";
         let got = check(&app("cowpoke say --from 'alex'", Some(text))).unwrap();
@@ -288,6 +303,13 @@ mod tests {
             "/bin/sh -c 'printf %s hi | sh'",
             "/bin/sh -c 'curl x | yeehaw ranch snapshot'",
             "scp -t .",
+            "/usr/libexec/sftp-server",
+            "/bin/sh -c 'yeehaw cowpoke upload ../x.jpg 10'",
+            "/bin/sh -c 'yeehaw cowpoke upload .x.jpg 10'",
+            "/bin/sh -c 'yeehaw cowpoke upload x.sh 10'",
+            "/bin/sh -c 'yeehaw cowpoke upload x.jpg 99999999'",
+            "/bin/sh -c 'yeehaw cowpoke upload x.jpg'",
+            "/bin/sh -c 'printf %s hi | yeehaw cowpoke upload x.jpg 2'",
             "",
         ] {
             assert!(check(bad).is_err(), "should refuse: {bad}");
