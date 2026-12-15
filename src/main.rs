@@ -5,6 +5,9 @@ mod connect;
 mod cowpoke;
 mod cowpoke_tail;
 mod window_app;
+mod invite;
+mod invite_poster;
+mod gate;
 mod context;
 mod critters;
 mod crontab;
@@ -242,6 +245,11 @@ fn handle_subcommands(args: &[String]) -> bool {
             window_app::handle_subcommand(args);
             true
         }
+        Some("invite") => {
+            invite::handle_subcommand(args);
+            true
+        }
+        Some("gate") => gate::run(),
         Some("connect") => {
             match args.get(2) {
                 Some(name) => {

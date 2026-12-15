@@ -1124,6 +1124,13 @@ fn apply_dashboard_action(app: &mut App, action: DashboardAction) {
             Some(Err(e)) => app.error = Some(format!("Couldn't start the cowpoke: {}", e)),
             None => app.global_dashboard.cowpoke_name = None,
         },
+        DashboardAction::InvitePhone => match open_invite_window() {
+            Ok(idx) => {
+                app.refresh_windows();
+                tmux::switch_to_window(idx);
+            }
+            Err(e) => app.error = Some(format!("Couldn't open the invite: {}", e)),
+        },
         DashboardAction::HireCowpoke(name) => match crate::cowpoke::hire(&name) {
             Ok(idx) => {
                 app.global_dashboard.cowpoke_name = Some(name.trim().to_string());
@@ -2400,6 +2407,8 @@ pub enum DashboardAction {
     OpenCowpoke,
     /// The hire form was submitted with this name.
     HireCowpoke(String),
+    /// `i` on the Barns panel: `yeehaw invite --show` in its own window.
+    InvitePhone,
 }
 
 pub enum ProjectAction {
@@ -4228,4 +4237,13 @@ mod tests {
         assert!(bar.contains("help"), "the bottom bar hides `?`: {bar:?}");
         assert!(bar.contains("jump"), "the bottom bar lost `1-9`: {bar:?}");
     }
+}
+
+/// The invite in a window of its own: the code in the terminal and on this
+/// screen, then the outcome, held until Enter so it isn't missed.
+fn open_invite_window() -> anyhow::Result<u32> {
+    let exe = std::env::current_exe()?;
+    let exe = format!("'{}'", exe.display().to_string().replace('\'', r"'\''"));
+    let command = format!("{exe} invite --show; printf '\\nPress Enter to close. '; read _");
+    tmux::create_task_window("invite", "invite", &command, "~")
 }

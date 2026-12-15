@@ -344,6 +344,9 @@ impl GlobalDashboard {
                     KeyCode::Char('s') => if let Some(i) = sel { return DashboardAction::SshToBarn(i) },
                     KeyCode::Char('c') => if let Some(i) = sel { return DashboardAction::ConnectBarn(i) },
                     KeyCode::Char('d') => if let Some(i) = sel { return DashboardAction::RequestDeleteBarn(i) },
+                    // A phone joins this machine, whichever row is selected:
+                    // the invite's listener runs here.
+                    KeyCode::Char('i') => return DashboardAction::InvitePhone,
                     _ => {}
                 }
             }
@@ -587,7 +590,7 @@ impl GlobalDashboard {
         let barns_panel = Panel {
             title: "Barns",
             focused: self.focused_panel == FocusedPanel::Barns,
-            hints: Some("[n] new  [d] delete  [/] filter"),
+            hints: Some("[n] new  [d] delete  [i] invite a phone  [/] filter"),
         };
         let barns_inner = barns_panel.render(frame, left_panels[1]);
         let (barn_items, _) = list::filter_items(build_barn_items(barns, connected_barns), &self.filter_for(FocusedPanel::Barns));
