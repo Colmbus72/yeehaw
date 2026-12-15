@@ -112,13 +112,25 @@ pub fn events_from_line(line: &str) -> Vec<Value> {
 /// Anything else was typed into the window by hand.
 fn unwrap_envelope(text: &str) -> (String, String) {
     let parsed = (|| {
-        let rest = text.strip_prefix("<ranch-message from=\"")?;
+        let rest = strip_pasted(text.trim()).strip_prefix("<ranch-message from=\"")?;
         let (from, rest) = rest.split_once('"')?;
         let (_, body) = rest.split_once(">\n")?;
         let body = body.trim_end().strip_suffix("</ranch-message>")?;
         Some((from.to_string(), body.trim().to_string()))
     })();
     parsed.unwrap_or_else(|| ("window".to_string(), text.to_string()))
+}
+
+/// Claude Code wraps a long paste, such as a long `say`, in
+/// `<pasted_content id="…">` … `</pasted_content id="…">`. The envelope is inside.
+fn strip_pasted(text: &str) -> &str {
+    let unwrapped = (|| {
+        let rest = text.strip_prefix("<pasted_content id=\"")?;
+        let (id, rest) = rest.split_once("\">")?;
+        let closing = format!("</pasted_content id=\"{id}\">");
+        Some(rest.trim_end().strip_suffix(closing.as_str())?.trim())
+    })();
+    unwrapped.unwrap_or(text)
 }
 
 /// `mcp__yeehaw__list_sessions` → `yeehaw list_sessions`.
@@ -301,6 +313,22 @@ mod tests {
         assert_eq!(e[0]["text"], "Build failed.\nSee log.");
         assert_eq!(e[0]["id"], "u1");
         assert_eq!(e[0]["t"], 1797284421);
+    }
+
+    #[test]
+    fn a_long_message_pasted_by_claude_code_still_shows_its_sender() {
+        let l = line(json!({"type":"user","uuid":"u3","message":{"content":
+            "\n\n<pasted_content id=\"66b9\">\n<ranch-message from=\"owner\" at=\"2026-12-15 10:15\">\nA long one.\nTwo lines.\n</ranch-message>\n</pasted_content id=\"66b9\">\n"}}));
+        let e = events_from_line(&l);
+        assert_eq!(e[0]["from"], "owner");
+        assert_eq!(e[0]["text"], "A long one.\nTwo lines.");
+    }
+
+    #[test]
+    fn a_pasted_block_without_an_envelope_is_from_window() {
+        let l = line(json!({"type":"user","uuid":"u4","message":{"content":"<pasted_content id=\"1\">\nnotes\n</pasted_content id=\"1\">"}}));
+        let e = events_from_line(&l);
+        assert_eq!(e[0]["from"], "window");
     }
 
     #[test]
