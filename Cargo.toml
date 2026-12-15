@@ -72,6 +72,10 @@ fs2 = "0.4"
 # hashed, never the file's bytes.
 sha2 = "0.10"
 
+# Phone invites: the QR code (no image deps) and the host key fingerprint.
+qrcode = { version = "0.14", default-features = false }
+base64 = "0.22"
+
 [dev-dependencies]
 tempfile = "3"
 

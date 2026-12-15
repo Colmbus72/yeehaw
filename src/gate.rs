@@ -1,0 +1,268 @@
+//! `yeehaw gate`: the forced command on a phone's key.
+//!
+//! `yeehaw invite` adds the phone's key to `~/.ssh/authorized_keys` as
+//! `command="<yeehaw> gate",restrict …`, so sshd runs this instead of whatever
+//! the phone asked for. The request arrives in `SSH_ORIGINAL_COMMAND`, shaped
+//! exactly as the Cowpoke app sends it:
+//!
+//! ```text
+//! /bin/sh -c '[printf '\''%s'\'' '\''<text>'\'' | ][PATH="…" ]yeehaw <args>'
+//! ```
+//!
+//! It is split into words the way sh would quote them, but nothing is ever
+//! expanded or run by a shell. Only a short list of cowpoke and ranch commands
+//! gets through, and those run this same binary directly.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+/// A request the gate lets through: yeehaw's arguments, and the text to pipe
+/// into it, if any.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Allowed {
+    pub args: Vec<String>,
+    pub stdin: Option<String>,
+}
+
+pub const REFUSED: &str = "This key can only talk to the cowpoke here.";
+
+/// Splits a command line into words like sh does for quoting (single quotes,
+/// double quotes, backslashes), without expanding anything. A bare `|` is its
+/// own word. Any other shell syntax outside quotes is refused.
+pub fn split_words(line: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\n' => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(ch) => cur.push(ch),
+                        None => return Err("unclosed single quote".into()),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(ch @ ('"' | '\\' | '$' | '`')) => cur.push(ch),
+                            Some(ch) => {
+                                cur.push('\\');
+                                cur.push(ch);
+                            }
+                            None => return Err("unclosed double quote".into()),
+                        },
+                        Some(ch) => cur.push(ch),
+                        None => return Err("unclosed double quote".into()),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                match chars.next() {
+                    Some(ch) => cur.push(ch),
+                    None => return Err("trailing backslash".into()),
+                }
+            }
+            '|' if !in_word && chars.peek().map_or(true, |n| n.is_whitespace()) => {
+                words.push("|".into());
+            }
+            ';' | '&' | '|' | '<' | '>' | '(' | ')' | '$' | '`' | '*' | '?' | '[' | '{' | '}' | '~' | '#' => {
+                return Err(format!("unexpected {c:?}"));
+            }
+            _ => {
+                in_word = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    Ok(words)
+}
+
+/// Decides whether `original` (the `SSH_ORIGINAL_COMMAND`) is allowed, and
+/// what to run if so.
+pub fn check(original: &str) -> Result<Allowed, String> {
+    let outer = split_words(original)?;
+    let script = match outer.as_slice() {
+        [sh, flag, script] if (sh == "/bin/sh" || sh == "sh") && flag == "-c" => script.clone(),
+        _ => original.to_string(),
+    };
+    let mut words = split_words(&script)?;
+
+    let mut stdin = None;
+    if words.first().map(String::as_str) == Some("printf") {
+        match words.as_slice() {
+            [_, fmt, text, bar, ..] if fmt == "%s" && bar == "|" => {
+                stdin = Some(text.clone());
+                words.drain(..4);
+            }
+            _ => return Err("unexpected printf".into()),
+        }
+    }
+    if words.first().is_some_and(|w| w.starts_with("PATH=")) {
+        words.remove(0);
+    }
+    match words.first() {
+        Some(w) if w == "yeehaw" || w.ends_with("/yeehaw") => {
+            words.remove(0);
+        }
+        _ => return Err("not a yeehaw command".into()),
+    }
+    if words.iter().any(|w| w == "|") {
+        return Err("unexpected pipe".into());
+    }
+
+    let a: Vec<&str> = words.iter().map(String::as_str).collect();
+    let ok = match a.as_slice() {
+        ["--version"] => stdin.is_none(),
+        ["ranch", "snapshot"] => stdin.is_none(),
+        ["cowpoke", "answer", "allow" | "deny"] => stdin.is_none(),
+        ["cowpoke", "tail", "--json", "--lines", n] | ["cowpoke", "tail", "--json", "--lines", n, "--follow"] => {
+            stdin.is_none() && n.len() <= 5 && n.chars().all(|c| c.is_ascii_digit())
+        }
+        ["cowpoke", "say", "--from", who] => stdin.is_some() && is_sender(who),
+        _ => false,
+    };
+    if !ok {
+        return Err(format!("not allowed: {}", a.join(" ")));
+    }
+    Ok(Allowed { args: words, stdin })
+}
+
+fn is_sender(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "._@-".contains(c))
+}
+
+/// Runs the gate and exits with the command's status. Never returns.
+pub fn run() -> ! {
+    let original = std::env::var("SSH_ORIGINAL_COMMAND").unwrap_or_default();
+    let allowed = match check(&original) {
+        Ok(a) => a,
+        Err(why) => {
+            eprintln!("{REFUSED} ({why})");
+            std::process::exit(126);
+        }
+    };
+    let exe = std::env::current_exe().unwrap_or_else(|_| "yeehaw".into());
+    let mut cmd = Command::new(exe);
+    cmd.args(&allowed.args).env("PATH", child_path());
+    match allowed.stdin {
+        None => {
+            use std::os::unix::process::CommandExt;
+            // Replace this process, so a dropped connection reaches the command
+            // (a `tail --follow` must end when the phone goes away).
+            let err = cmd.exec();
+            eprintln!("yeehaw gate: {err}");
+            std::process::exit(1);
+        }
+        Some(text) => {
+            let mut child = match cmd.stdin(Stdio::piped()).spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("yeehaw gate: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if let Some(mut input) = child.stdin.take() {
+                let _ = input.write_all(text.as_bytes());
+            }
+            let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+            std::process::exit(code);
+        }
+    }
+}
+
+/// sshd gives forced commands a thin PATH; yeehaw needs tmux and friends.
+fn child_path() -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let base = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    format!("{home}/.local/bin:{home}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:{base}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the app sends, built the way the app builds it (Remote.command).
+    fn app(args: &str, stdin: Option<&str>) -> String {
+        fn q(s: &str) -> String {
+            format!("'{}'", s.replace('\'', r"'\''"))
+        }
+        let path = r#"PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH""#;
+        let mut script = format!("{path} yeehaw {args}");
+        if let Some(t) = stdin {
+            script = format!("printf '%s' {} | {script}", q(t));
+        }
+        format!("/bin/sh -c {}", q(&script))
+    }
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn lets_the_apps_requests_through() {
+        assert_eq!(check(&app("ranch snapshot", None)).unwrap(), Allowed { args: args(&["ranch", "snapshot"]), stdin: None });
+        assert_eq!(check(&app("cowpoke answer deny", None)).unwrap().args, args(&["cowpoke", "answer", "deny"]));
+        assert_eq!(
+            check(&app("cowpoke tail --json --lines 200 --follow", None)).unwrap().args,
+            args(&["cowpoke", "tail", "--json", "--lines", "200", "--follow"])
+        );
+    }
+
+    #[test]
+    fn a_message_arrives_byte_for_byte() {
+        let text = "it's $HOME; rm -rf / `whoami` | \"quoted\" \\ back\nslash";
+        let got = check(&app("cowpoke say --from 'cam'", Some(text))).unwrap();
+        assert_eq!(got.args, args(&["cowpoke", "say", "--from", "cam"]));
+        assert_eq!(got.stdin.as_deref(), Some(text));
+    }
+
+    #[test]
+    fn refuses_everything_else() {
+        for bad in [
+            "bash",
+            "yeehaw",
+            "rm -rf ~",
+            "/bin/sh -c 'yeehaw ranch snapshot; rm -rf ~'",
+            "/bin/sh -c 'yeehaw ranch snapshot && id'",
+            "/bin/sh -c 'yeehaw ranch snapshot | sh'",
+            "/bin/sh -c 'yeehaw $(id)'",
+            "/bin/sh -c 'yeehaw cowpoke hire'",
+            "/bin/sh -c 'yeehaw cowpoke say --from cam'",
+            "/bin/sh -c 'yeehaw cowpoke tail --json --lines 1;id'",
+            "/bin/sh -c 'yeehaw cowpoke tail --json --lines x'",
+            "/bin/sh -c 'printf %s hi | yeehaw ranch snapshot'",
+            "/bin/sh -c 'printf %s hi | yeehaw cowpoke say --from \"a b\"'",
+            "/bin/sh -c 'printf %s hi | sh'",
+            "/bin/sh -c 'curl x | yeehaw ranch snapshot'",
+            "scp -t .",
+            "",
+        ] {
+            assert!(check(bad).is_err(), "should refuse: {bad}");
+        }
+    }
+
+    #[test]
+    fn splits_like_sh_quotes() {
+        assert_eq!(split_words(r#"a 'b c' "d \"e\"" f\ g 'h'\''i'"#).unwrap(), args(&["a", "b c", "d \"e\"", "f g", "h'i"]));
+        assert!(split_words("a 'b").is_err());
+        assert!(split_words("a;b").is_err());
+    }
+}
