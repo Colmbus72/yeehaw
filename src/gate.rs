@@ -162,6 +162,9 @@ pub fn run() -> ! {
     let exe = std::env::current_exe().unwrap_or_else(|_| "yeehaw".into());
     let mut cmd = Command::new(exe);
     cmd.args(&allowed.args).env("PATH", child_path());
+    if let Some(locale) = utf8_locale(|k| std::env::var(k).ok()) {
+        cmd.env("LC_ALL", locale);
+    }
     match allowed.stdin {
         None => {
             use std::os::unix::process::CommandExt;
@@ -188,6 +191,24 @@ pub fn run() -> ! {
     }
 }
 
+/// The UTF-8 locale to force, when the session hasn't one.
+///
+/// sshd runs forced commands with no locale at all, and tmux then prints the
+/// tabs in `list-windows -F` as `_`. Yeehaw couldn't read its own window list,
+/// took the cowpoke for asleep and started a second one on every message.
+fn utf8_locale(var: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    // The first of these that is set decides, as it does for tmux.
+    let current = ["LC_ALL", "LC_CTYPE", "LANG"].iter().find_map(|k| var(k).filter(|v| !v.is_empty()));
+    let utf8 = current.map(|v| {
+        let v = v.to_ascii_lowercase();
+        v.contains("utf-8") || v.contains("utf8")
+    });
+    if utf8 == Some(true) {
+        return None;
+    }
+    Some(if cfg!(target_os = "macos") { "en_US.UTF-8" } else { "C.UTF-8" })
+}
+
 /// sshd gives forced commands a thin PATH; yeehaw needs tmux and friends.
 fn child_path() -> String {
     let home = std::env::var("HOME").unwrap_or_default();
@@ -198,6 +219,20 @@ fn child_path() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_without_a_utf8_locale_gets_one() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+        };
+        // What sshd hands a forced command: nothing.
+        assert!(utf8_locale(env(&[])).is_some());
+        assert!(utf8_locale(env(&[("LANG", "C")])).is_some());
+        // LC_ALL wins over a UTF-8 LANG, as it does for tmux.
+        assert!(utf8_locale(env(&[("LC_ALL", "C"), ("LANG", "en_US.UTF-8")])).is_some());
+        assert_eq!(utf8_locale(env(&[("LANG", "en_US.UTF-8")])), None);
+        assert_eq!(utf8_locale(env(&[("LC_CTYPE", "C.utf8")])), None);
+    }
 
     /// What the app sends, built the way the app builds it (Remote.command).
     fn app(args: &str, stdin: Option<&str>) -> String {
