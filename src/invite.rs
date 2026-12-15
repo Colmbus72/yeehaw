@@ -356,6 +356,12 @@ pub fn qr(link: &str) -> Result<qrcode::QrCode> {
     Ok(qrcode::QrCode::with_error_correction_level(link, qrcode::EcLevel::H)?)
 }
 
+/// The terminal's code. Nothing covers it, so it can use the lowest error
+/// correction: a smaller grid that fits an 11-inch screen.
+pub fn qr_plain(link: &str) -> Result<qrcode::QrCode> {
+    Ok(qrcode::QrCode::with_error_correction_level(link, qrcode::EcLevel::L)?)
+}
+
 /// Rows of the code, `true` = dark, without a quiet zone.
 pub fn modules(code: &qrcode::QrCode) -> Vec<Vec<bool>> {
     let w = code.width();
@@ -546,7 +552,7 @@ fn run(o: Options) -> Result<bool> {
 
     let tty = std::io::stdout().is_terminal();
     println!("\nInvite a phone to {barn}\n");
-    print!("{}", terminal_qr(&m, tty));
+    print!("{}", terminal_qr(&modules(&qr_plain(&link)?), tty));
     println!("\n  Scan it with the iPhone's Camera, or in Cowpoke: Add a barn → Scan.");
     println!("  Or send the phone this link:\n  {link}\n");
     println!("  The phone will reach {barn} at {host}{via}.");
@@ -771,5 +777,13 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), (m.len() + 4).div_ceil(2));
         assert_eq!(lines[0].chars().count(), 2 + m.len() + 4);
+    }
+
+    #[test]
+    fn the_terminal_code_is_much_smaller_than_the_posters() {
+        let link = sample().link();
+        let plain = modules(&qr_plain(&link).unwrap()).len();
+        let poster = modules(&qr(&link).unwrap()).len();
+        assert!(plain <= 45 && plain + 12 <= poster, "terminal {plain}, poster {poster}");
     }
 }
