@@ -1,20 +1,25 @@
 //! `yeehaw invite`: let one phone join this barn by scanning a code.
 //!
-//! Checks Remote Login and Tailscale, opens a one-time join listener on this
-//! barn's Tailscale address, and shows a QR code for
-//! `https://yeehaw.cool/join#…`. The phone sends its public key and the
-//! one-time code; the key goes into `~/.ssh/authorized_keys` behind
+//! Checks Remote Login, opens a one-time join listener, and shows a QR code
+//! for `https://yeehaw.cool/join#…`. The address is the Tailscale one when
+//! Tailscale is running, otherwise this machine's address on the local
+//! network, or whatever `--host` says (a hostname, a mapped address).
+//!
+//! The phone sends its public key with an HMAC of it keyed by the one-time
+//! code, so the code itself never crosses the network and a key can't be
+//! swapped in transit. The key goes into `~/.ssh/authorized_keys` behind
 //! `yeehaw gate`, so it can only talk to the cowpoke. One invite, one phone,
 //! one barn. See docs/plans/2026-12-14-invite-design.md.
 
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
+use hmac::{Hmac, Mac};
 use rand::Rng;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -26,7 +31,8 @@ const DEFAULT_MINUTES: u64 = 10;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invite {
     pub barn: String,
-    pub host: Ipv4Addr,
+    /// Where the phone reaches this barn: an IP or a hostname.
+    pub host: String,
     pub user: String,
     pub ssh_port: u16,
     /// The ed25519 host key's SHA256 fingerprint, without the `SHA256:` prefix.
@@ -40,7 +46,7 @@ impl Invite {
         let mut s = format!(
             "https://yeehaw.cool/join#v=1&n={}&h={}&u={}&k={}&j={}&c={}",
             pct(&self.barn),
-            self.host,
+            pct(&self.host),
             pct(&self.user),
             pct(&self.host_key),
             self.join_port,
@@ -152,10 +158,18 @@ fn set_mode(p: &Path, mode: u32) -> Result<()> {
 
 // MARK: the join exchange
 
+/// The phone's proof that it scanned the code: hex HMAC-SHA256, keyed by the
+/// code, of `cowpoke-join-v1`, the key line and the phone's name.
+pub fn proof(code: &str, key: &str, name: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(code.as_bytes()).expect("HMAC takes any key length");
+    mac.update(format!("cowpoke-join-v1\n{key}\n{name}").as_bytes());
+    mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[derive(Deserialize)]
 struct JoinRequest {
     #[serde(default)]
-    code: String,
+    proof: String,
     #[serde(default)]
     key: String,
     #[serde(default)]
@@ -203,7 +217,7 @@ fn handle(mut s: TcpStream, invite: &Invite, keys: &Path, exe: &Path, last_try: 
             return Step::Rejected;
         }
     };
-    if !same(&req.code, &invite.code) {
+    if !same(&req.proof, &proof(&invite.code, &req.key, &req.name)) {
         let msg = if last_try {
             "That invite code didn't match too many times, so the invite closed. Run yeehaw invite again."
         } else {
@@ -409,13 +423,55 @@ fn open_file(p: &Path) {
 
 fn usage() -> ! {
     println!(
-        "yeehaw invite [--show] [--minutes N]\n\n\
+        "yeehaw invite [--show] [--host ADDR] [--ssh-port N] [--join-port N] [--minutes N]\n\n\
          Shows a code that lets one phone join this barn in the Cowpoke app.\n\
          The phone can then talk to this barn's cowpoke, and nothing else.\n\n\
-         --show       also open the code as a page on this screen\n\
-         --minutes N  how long the invite stays open (default {DEFAULT_MINUTES})"
+         --show         also open the code as a page on this screen\n\
+         --host ADDR    the address the phone should use: an IP or hostname\n\
+         \x20              (default: Tailscale if it's running, else this network's address)\n\
+         --ssh-port N   the ssh port the phone should use (default 22)\n\
+         --join-port N  listen for the phone on this port (default: any free port)\n\
+         --minutes N    how long the invite stays open (default {DEFAULT_MINUTES})"
     );
     std::process::exit(0)
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Options {
+    pub show: bool,
+    pub host: Option<String>,
+    pub ssh_port: Option<u16>,
+    pub join_port: Option<u16>,
+    pub minutes: u64,
+}
+
+pub fn parse_options(rest: &[String]) -> Result<Options> {
+    let mut o = Options { minutes: DEFAULT_MINUTES, ..Default::default() };
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (a.as_str(), None),
+        };
+        let mut value = |name: &str| -> Result<String> {
+            inline.clone().or_else(|| it.next().cloned()).filter(|v| !v.is_empty()).ok_or_else(|| anyhow!("{name} needs a value"))
+        };
+        match flag {
+            "--show" => o.show = true,
+            "--host" => o.host = Some(value("--host")?),
+            "--ssh-port" => o.ssh_port = Some(value("--ssh-port")?.parse().context("--ssh-port takes a port number")?),
+            "--join-port" => o.join_port = Some(value("--join-port")?.parse().context("--join-port takes a port number")?),
+            "--minutes" => o.minutes = value("--minutes")?.parse::<u64>().context("--minutes takes a number")?.clamp(1, 60),
+            other => bail!("unknown option {other} (see yeehaw invite --help)"),
+        }
+    }
+    if let Some(h) = &o.host {
+        let ok = h.len() <= 253 && h.chars().all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c));
+        if !ok {
+            bail!("--host takes an IP address or hostname, like 192.168.1.20 or mac.example.com");
+        }
+    }
+    Ok(o)
 }
 
 pub fn handle_subcommand(args: &[String]) {
@@ -423,15 +479,8 @@ pub fn handle_subcommand(args: &[String]) {
     if rest.iter().any(|a| a == "-h" || a == "--help" || a == "help") {
         usage();
     }
-    let show = rest.iter().any(|a| a == "--show");
-    let minutes = rest
-        .iter()
-        .position(|a| a == "--minutes")
-        .and_then(|i| rest.get(i + 1))
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_MINUTES)
-        .clamp(1, 60);
-    match run(show, minutes) {
+    let result = parse_options(rest).and_then(run);
+    match result {
         Ok(true) => {}
         Ok(false) => std::process::exit(1),
         Err(e) => {
@@ -441,20 +490,48 @@ pub fn handle_subcommand(args: &[String]) {
     }
 }
 
-fn run(show: bool, minutes: u64) -> Result<bool> {
-    let ssh_port = 22;
-    if !remote_login_on(ssh_port) {
+/// This machine's address on the network it routes through. Nothing is sent:
+/// connecting a UDP socket only picks the outgoing interface.
+fn lan_ip() -> Option<IpAddr> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    let ip = s.local_addr().ok()?.ip();
+    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+}
+
+/// Where to listen: on the address itself when it's one of this machine's,
+/// otherwise everywhere (a hostname, or an address mapped to this machine).
+fn bind_addr(host: &str) -> IpAddr {
+    match host.parse::<IpAddr>() {
+        Ok(ip) if TcpListener::bind((ip, 0)).is_ok() => ip,
+        _ => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+    }
+}
+
+fn run(o: Options) -> Result<bool> {
+    let ssh_port = o.ssh_port.unwrap_or(22);
+    if o.ssh_port.is_none() && !remote_login_on(ssh_port) {
         bail!(
             "Remote Login is off, so a phone can't connect.\n  \
              Turn it on: System Settings → General → Sharing → Remote Login."
         );
     }
-    let net = tailnet()?;
+    // Tailscale when it's running; it's never required.
+    let net = tailnet().ok();
+    let (host, via) = match (&o.host, &net) {
+        (Some(h), _) => (h.clone(), String::new()),
+        (None, Some(n)) => (n.ip.to_string(), " over Tailscale".to_string()),
+        (None, None) => {
+            let ip = lan_ip().ok_or_else(|| anyhow!("couldn't find this machine's network address. Pass one with --host."))?;
+            (ip.to_string(), " on this network".to_string())
+        }
+    };
     let barn = crate::config::this_machine_label().unwrap_or_else(|| "this-mac".into());
-    let listener = TcpListener::bind((net.ip, 0)).with_context(|| format!("couldn't listen on {}", net.ip))?;
+    let bind = bind_addr(&host);
+    let listener = TcpListener::bind((bind, o.join_port.unwrap_or(0))).with_context(|| format!("couldn't listen on {bind}"))?;
     let invite = Invite {
         barn: barn.clone(),
-        host: net.ip,
+        host: host.clone(),
         user: user_name(),
         ssh_port,
         host_key: host_key()?,
@@ -464,22 +541,29 @@ fn run(show: bool, minutes: u64) -> Result<bool> {
     let link = invite.link();
     let code = qr(&link)?;
     let m = modules(&code);
-    let until = Instant::now() + Duration::from_secs(minutes * 60);
-    let closes = (chrono::Local::now() + chrono::Duration::minutes(minutes as i64)).format("%H:%M").to_string();
+    let until = Instant::now() + Duration::from_secs(o.minutes * 60);
+    let closes = (chrono::Local::now() + chrono::Duration::minutes(o.minutes as i64)).format("%H:%M").to_string();
 
     let tty = std::io::stdout().is_terminal();
     println!("\nInvite a phone to {barn}\n");
     print!("{}", terminal_qr(&m, tty));
     println!("\n  Scan it with the iPhone's Camera, or in Cowpoke: Add a barn → Scan.");
     println!("  Or send the phone this link:\n  {link}\n");
-    match net.phones.as_slice() {
-        [] => println!("  No iPhone on your tailnet yet: install Tailscale on the phone and sign in to the same account."),
-        phones => {
-            let names: Vec<String> = phones.iter().map(|(n, on)| if *on { n.clone() } else { format!("{n} (offline)") }).collect();
-            println!("  On your tailnet: {}", names.join(", "));
+    println!("  The phone will reach {barn} at {host}{via}.");
+    if o.host.is_none() && net.is_none() {
+        println!("  Off this network? Use Tailscale, or pass --host with an address the phone can reach.");
+    }
+    if let Some(n) = &net {
+        match n.phones.as_slice() {
+            [] if o.host.is_none() => println!("  No iPhone on your tailnet yet: install Tailscale on the phone and sign in to the same account."),
+            [] => {}
+            phones => {
+                let names: Vec<String> = phones.iter().map(|(n, on)| if *on { n.clone() } else { format!("{n} (offline)") }).collect();
+                println!("  On your tailnet: {}", names.join(", "));
+            }
         }
     }
-    let _poster = if show {
+    let _poster = if o.show {
         let p = write_poster(&invite, &m, &closes)?;
         open_file(&p.file);
         println!("  Opened the code on this screen.");
@@ -497,7 +581,7 @@ fn run(show: bool, minutes: u64) -> Result<bool> {
             Ok(true)
         }
         Outcome::Expired => {
-            println!("The invite closed after {minutes} minutes. Run yeehaw invite again when the phone is ready.");
+            println!("The invite closed after {} minutes. Run yeehaw invite again when the phone is ready.", o.minutes);
             Ok(false)
         }
         Outcome::TooManyTries => {
@@ -514,7 +598,7 @@ mod tests {
     fn sample() -> Invite {
         Invite {
             barn: "studio air".into(),
-            host: Ipv4Addr::new(100, 111, 52, 50),
+            host: "100.64.0.50".into(),
             user: "alex".into(),
             ssh_port: 22,
             host_key: "ab+c/d".into(),
@@ -535,6 +619,42 @@ mod tests {
         let mut i = sample();
         i.ssh_port = 2222;
         assert!(i.link().ends_with("&p=2222"));
+    }
+
+    #[test]
+    fn the_proof_is_hmac_sha256_of_key_and_name() {
+        // Python: hmac.new(code, b"cowpoke-join-v1\n" + key + b"\n" + name, sha256).hexdigest()
+        assert_eq!(proof("abcdefghijklmnopqrst", "ssh-ed25519 AAAAk", "Alex's iPhone"), "72e806bb3266c06ab4c30a0d8292b513de4e7fa7483c7b533141e38ae15b1c37");
+    }
+
+    #[test]
+    fn a_seen_proof_cannot_carry_another_key() {
+        let d = scratch("swap");
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let inv = sample();
+        let (inv2, keys) = (inv.clone(), d.join("authorized_keys"));
+        let t = std::thread::spawn(move || serve(&l, &inv2, &keys, Path::new("/x/yeehaw"), Instant::now() + Duration::from_secs(20)).unwrap());
+        let other = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        // Someone watching the network replays the phone's proof with their own key.
+        let replay = join(port, serde_json::json!({"proof":proof(&inv.code, KEY, "Phone"),"key":other,"name":"Phone"}));
+        assert_eq!(replay["ok"], false);
+        let ok = join(port, serde_json::json!({"proof":proof(&inv.code, KEY, "Phone"),"key":KEY,"name":"Phone"}));
+        assert_eq!(ok["ok"], true);
+        t.join().unwrap();
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn options_parse_with_or_without_equals() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let o = parse_options(&a(&["--show", "--host", "mac.example.com", "--ssh-port=2222", "--join-port", "7777", "--minutes", "90"])).unwrap();
+        assert_eq!(o, Options { show: true, host: Some("mac.example.com".into()), ssh_port: Some(2222), join_port: Some(7777), minutes: 60 });
+        assert_eq!(parse_options(&[]).unwrap().minutes, DEFAULT_MINUTES);
+        assert!(parse_options(&a(&["--host"])).is_err());
+        assert!(parse_options(&a(&["--host", "x; rm -rf ~"])).is_err());
+        assert!(parse_options(&a(&["--ssh-port", "lots"])).is_err());
+        assert!(parse_options(&a(&["--nope"])).is_err());
     }
 
     #[test]
@@ -612,11 +732,12 @@ mod tests {
         let t = std::thread::spawn(move || {
             serve(&l, &inv2, &keys2, Path::new("/x/yeehaw"), Instant::now() + Duration::from_secs(20)).unwrap()
         });
-        let wrong = join(port, serde_json::json!({"v":1,"code":"nope","key":KEY,"name":"Phone"}));
+        let wrong = join(port, serde_json::json!({"v":1,"proof":proof("nope", KEY, "Phone"),"key":KEY,"name":"Phone"}));
         assert_eq!(wrong["ok"], false);
-        let bad_key = join(port, serde_json::json!({"v":1,"code":inv.code,"key":"ssh-rsa AAAA","name":"Phone"}));
+        let bad_key = join(port, serde_json::json!({"v":1,"proof":proof(&inv.code, "ssh-rsa AAAA", "Phone"),"key":"ssh-rsa AAAA","name":"Phone"}));
         assert_eq!(bad_key["ok"], false);
-        let ok = join(port, serde_json::json!({"v":1,"code":inv.code,"key":KEY,"name":"Alex's iPhone"}));
+        let p = proof(&inv.code, KEY, "Alex's iPhone");
+        let ok = join(port, serde_json::json!({"v":1,"proof":p,"key":KEY,"name":"Alex's iPhone"}));
         assert_eq!(ok, serde_json::json!({"ok":true,"barn":"studio air","user":"alex"}));
         match t.join().unwrap() {
             Outcome::Joined { name } => assert_eq!(name, "Alex's iPhone"),
@@ -635,7 +756,7 @@ mod tests {
         let (inv, keys) = (sample(), d.join("authorized_keys"));
         let t = std::thread::spawn(move || serve(&l, &inv, &keys, Path::new("/x/yeehaw"), Instant::now() + Duration::from_secs(20)).unwrap());
         for _ in 0..MAX_BAD_CODES {
-            assert_eq!(join(port, serde_json::json!({"code":"guess","key":KEY}))["ok"], false);
+            assert_eq!(join(port, serde_json::json!({"proof":proof("guess", KEY, ""),"key":KEY}))["ok"], false);
         }
         assert!(matches!(t.join().unwrap(), Outcome::TooManyTries));
         assert!(!d.join("authorized_keys").exists());

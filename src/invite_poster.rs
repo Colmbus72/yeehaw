@@ -166,7 +166,7 @@ mod tests {
     fn the_page_cannot_be_broken_out_of() {
         let inv = Invite {
             barn: "</script><b>x".into(),
-            host: std::net::Ipv4Addr::LOCALHOST,
+            host: "127.0.0.1".into(),
             user: "u".into(),
             ssh_port: 22,
             host_key: "k".into(),

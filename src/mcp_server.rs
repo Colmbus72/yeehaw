@@ -36,7 +36,7 @@ Vocabulary maps to real things the user owns:\n\
 - Worms — scheduled jobs / cron triggers.\n\
 - Trails — multi-step automations the user has saved.\n\n\
 Default to list_projects / get_project / list_barns / list_herds early in any task that touches the user's own systems. The yeehaw-project-setup prompt is available for configuring a new project's metadata and wiki.\n\n\
-To connect the user's iPhone (the Cowpoke app) to this machine, run `yeehaw invite --show` in the background: it checks Remote Login and Tailscale, opens a QR code on this screen and waits up to 10 minutes. Tell the user to scan it with the iPhone's camera; it prints \"joined\" when the phone is in. Don't paste the code or its link into the chat.";
+To connect the user's iPhone (the Cowpoke app) to this machine, run `yeehaw invite --show` in the background: it checks Remote Login, opens a QR code on this screen and waits up to 10 minutes. It uses Tailscale when that's running, otherwise this network's address; if the phone reaches this machine some other way (a hostname, a mapped port), pass --host and --ssh-port. Tell the user to scan it with the iPhone's camera; it prints \"joined\" when the phone is in. Don't paste the code or its link into the chat.";
 
 // ============================================================================
 // Parameter structs
