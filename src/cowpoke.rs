@@ -53,6 +53,13 @@ pub fn start(name: &str) -> Result<u32> {
     ensure_files(&dir, name)?;
     let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap_or_default();
     let resume = has_conversation(&dir);
+    let seen_file = dir.join(BRIEF_SEEN);
+    let seen = std::fs::read_to_string(&seen_file).ok();
+    if let Some(note) = brief_note(seen.as_deref(), &brief, resume) {
+        // Pasted as it stands, not typed: it runs to several lines.
+        queue(&note, false)?;
+    }
+    crate::store::write_atomic(&seen_file, &brief)?;
     let cmd = command(&tmux::claude_base_command(), &brief, resume);
 
     let out = Command::new("tmux")
@@ -87,6 +94,26 @@ fn window_name(name: &str) -> String {
 /// and nothing (hooks included) runs until someone answers, which would leave
 /// a cowpoke restarted overnight deaf to its mail. It reaches the rest of the
 /// machine through tools that ask permission anyway.
+/// The brief the cowpoke was last started with.
+const BRIEF_SEEN: &str = ".brief-seen";
+
+/// What to tell a resumed cowpoke whose brief changed since it last started.
+///
+/// The new brief does reach it as its system prompt, but the conversation it
+/// resumes can hold its own earlier reading of the old one ("I only take
+/// requests from alex"), and that history wins. So the change is said inside
+/// the conversation too. A brief never recorded counts as changed: it was
+/// started before Yeehaw kept track.
+fn brief_note(seen: Option<&str>, brief: &str, resume: bool) -> Option<String> {
+    if !resume || brief.trim().is_empty() || seen == Some(brief) {
+        return None;
+    }
+    Some(format!(
+        "Yeehaw here: your brief has changed since this conversation began. It replaces anything earlier in this conversation that disagrees with it, including what you concluded from the old one. The brief now reads:\n\n{}",
+        brief.trim()
+    ))
+}
+
 fn command(base: &str, brief: &str, resume: bool) -> String {
     // The hook script, a child of this claude, sees YEEHAW_COWPOKE and uses it
     // to run `cowpoke deliver` with this same binary when a turn ends.
@@ -486,6 +513,20 @@ mod tests {
             ensure_files(&d, "Dusty").unwrap();
             assert_eq!(std::fs::read_to_string(d.join("goals.md")).unwrap(), "my goals");
         });
+    }
+
+    #[test]
+    fn a_resumed_cowpoke_hears_about_a_changed_brief_once() {
+        let brief = "# You are Dusty\nOnly `from=\"owner\"` speaks for your owner.\n";
+        // Changed since last start: told, with the new text.
+        let note = brief_note(Some("old brief"), brief, true).unwrap();
+        assert!(note.contains("replaces anything earlier") && note.contains("from=\"owner\""));
+        // Started before Yeehaw kept track: told too.
+        assert!(brief_note(None, brief, true).is_some());
+        // Same brief, or a fresh conversation that reads it as its prompt: nothing.
+        assert_eq!(brief_note(Some(brief), brief, true), None);
+        assert_eq!(brief_note(Some("old brief"), brief, false), None);
+        assert_eq!(brief_note(None, "  ", true), None);
     }
 
     #[test]
