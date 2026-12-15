@@ -1,6 +1,6 @@
 [package]
 name = "yeehaw"
-version = "0.1.27"
+version = "0.1.28"
 edition = "2021"
 description = "Yeehaw — terminal ranch management for projects, servers, and Claude sessions"
 license = "MIT"
