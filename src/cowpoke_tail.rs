@@ -65,6 +65,13 @@ pub fn events_from_line(line: &str) -> Vec<Value> {
             if rec["isMeta"] == true || rec["isCompactSummary"] == true {
                 return out;
             }
+            // Claude Code marks who a turn came from; only a person's turns are
+            // messages. Background-task notices and the like are not.
+            if let Some(kind) = rec["origin"]["kind"].as_str() {
+                if kind != "human" {
+                    return out;
+                }
+            }
             let text = match &rec["message"]["content"] {
                 Value::String(s) => s.clone(),
                 Value::Array(blocks) => blocks
@@ -78,7 +85,11 @@ pub fn events_from_line(line: &str) -> Vec<Value> {
             let text = text.trim();
             // Tool results come back as user records with no text; slash
             // commands and their output are Claude's own bookkeeping.
-            if text.is_empty() || text.starts_with("<command-") || text.starts_with("<local-command") {
+            if text.is_empty()
+                || text.starts_with("<command-")
+                || text.starts_with("<local-command")
+                || text.starts_with("<task-notification>")
+            {
                 return out;
             }
             let (from, body) = unwrap_envelope(text);
@@ -313,6 +324,17 @@ mod tests {
         assert_eq!(e[0]["text"], "Build failed.\nSee log.");
         assert_eq!(e[0]["id"], "u1");
         assert_eq!(e[0]["t"], 1797284421);
+    }
+
+    #[test]
+    fn background_task_notices_are_left_out() {
+        let marked = line(json!({"type":"user","uuid":"u5","origin":{"kind":"task-notification"},
+            "message":{"content":"<task-notification>\n<task-id>abc</task-id>\n<status>completed</status>\n</task-notification>"}}));
+        assert!(events_from_line(&marked).is_empty());
+        let unmarked = line(json!({"type":"user","uuid":"u6","message":{"content":"<task-notification>\n<task-id>abc</task-id>\n</task-notification>"}}));
+        assert!(events_from_line(&unmarked).is_empty());
+        let person = line(json!({"type":"user","uuid":"u7","origin":{"kind":"human"},"message":{"content":"hello"}}));
+        assert_eq!(events_from_line(&person)[0]["text"], "hello");
     }
 
     #[test]
