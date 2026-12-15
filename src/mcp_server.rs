@@ -35,7 +35,7 @@ Vocabulary maps to real things the user owns:\n\
 - Ranch Hands — infrastructure automation runners (k8s, terraform); discover and sync resources from them.\n\
 - Worms — scheduled jobs / cron triggers.\n\
 - Trails — multi-step automations the user has saved.\n\n\
-Default to list_projects / get_project / list_barns / list_herds early in any task that touches the user's own systems. The yeehaw-project-setup prompt is available for configuring a new project's metadata and wiki.\n\n\
+Start with list_projects or list_barns in any task that touches the user's own systems. get_project gives a project's livestock and its wiki section titles; read only the sections you need with get_wiki_section. The yeehaw-project-setup prompt is available for configuring a new project's metadata and wiki.\n\n\
 To connect the user's iPhone (the Cowpoke app) to this machine, run `yeehaw invite --show` in the background: it checks Remote Login, opens a QR code on this screen and waits up to 10 minutes. It uses Tailscale when that's running, otherwise this network's address; if the phone reaches this machine some other way (a hostname, a mapped port), pass --host and --ssh-port. Tell the user to scan it with the iPhone's camera; it prints \"joined\" when the phone is in. Don't paste the code or its link into the chat.";
 
 // ============================================================================
@@ -480,9 +480,49 @@ fn ok_text(text: &str) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![Content::text(text)]))
 }
 
+// Compact, not pretty: every result lands in the model's context, and the
+// indentation of a pretty print is pure cost there.
 fn ok_json<T: Serialize>(val: &T) -> Result<CallToolResult, McpError> {
-    let text = serde_json::to_string_pretty(val).unwrap_or_default();
+    let text = serde_json::to_string(val).unwrap_or_default();
     ok_text(&text)
+}
+
+/// A project as the MCP tools show it: the wiki as section titles only.
+/// The wiki is most of a project's size (30k of Granary Pages' 34k characters),
+/// and get_wiki_section reads a section when one is needed.
+fn project_json(project: &types::Project) -> serde_json::Value {
+    let mut value = serde_json::to_value(project).unwrap_or_default();
+    if let Some(obj) = value.as_object_mut() {
+        let titles: Vec<&str> = project.wiki.iter().map(|s| s.title.as_str()).collect();
+        obj.insert("wiki".into(), serde_json::json!(titles));
+    }
+    value
+}
+
+/// Most characters of log output a tool returns. A log read asked for a few
+/// hundred lines has come back at 40k+ characters, most of it stack traces.
+const MAX_LOG_CHARS: usize = 20_000;
+
+/// Keep the end of `output` (the newest lines) within MAX_LOG_CHARS, cut at a
+/// line start, and say that it was cut.
+fn cap_log_output(output: String) -> String {
+    if output.len() <= MAX_LOG_CHARS {
+        return output;
+    }
+    let mut start = output.len() - MAX_LOG_CHARS;
+    while !output.is_char_boundary(start) {
+        start += 1;
+    }
+    let kept = match output[start..].find('\n') {
+        Some(i) => &output[start + i + 1..],
+        None => &output[start..],
+    };
+    format!(
+        "[showing the last {} of {} characters; ask for fewer lines or a narrower pattern to see more]\n{}",
+        kept.len(),
+        output.len(),
+        kept
+    )
 }
 
 fn err_text(text: &str) -> Result<CallToolResult, McpError> {
@@ -531,10 +571,10 @@ impl YeehawServer {
         ok_json(&simplified)
     }
 
-    #[tool(description = "Get details of a specific project including its livestock")]
+    #[tool(description = "Get a project: its livestock (deployments), herds, and wiki section titles. Read a wiki section with get_wiki_section")]
     async fn get_project(&self, params: Parameters<NameParam>) -> Result<CallToolResult, McpError> {
         match find_project(&params.0.name) {
-            Some(project) => ok_json(&project),
+            Some(project) => ok_json(&project_json(&project)),
             None => err_text(&format!("Project '{}' not found", params.0.name)),
         }
     }
@@ -569,7 +609,7 @@ impl YeehawServer {
         if let Some(color) = p.color { project.color = Some(color); }
         if let Some(path) = p.path { project.path = path; }
         match config::save_project(&mut project) {
-            Ok(()) => ok_json(&project),
+            Ok(()) => ok_json(&project_json(&project)),
             Err(e) => err_text(&format!("Failed: {}", e)),
         }
     }
@@ -654,7 +694,7 @@ impl YeehawServer {
         } else {
             read_local_logs(&full_path, lines, p.pattern.as_deref())
         };
-        ok_text(&output)
+        ok_text(&cap_log_output(output))
     }
 
     #[tool(description = "Read environment config from a livestock deployment")]
@@ -940,9 +980,9 @@ impl YeehawServer {
             let output = std::process::Command::new("sh").args(["-c", &cmd]).output()
                 .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
                 .unwrap_or_else(|e| format!("Failed: {}", e));
-            ok_text(&output)
+            ok_text(&cap_log_output(output))
         } else {
-            ok_text(&read_remote_output(&barn, &cmd))
+            ok_text(&cap_log_output(read_remote_output(&barn, &cmd)))
         }
     }
 
@@ -2503,5 +2543,46 @@ mod tests {
             assert_eq!(sh_capture(&script, Some(Path::new("/home/nobody")), None), "2",
                 "{value:?} did not stay one word per escaper");
         }
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+
+    #[test]
+    fn short_log_output_is_untouched() {
+        assert_eq!(cap_log_output("a\nb\n".to_string()), "a\nb\n");
+    }
+
+    #[test]
+    fn long_log_output_keeps_the_newest_whole_lines() {
+        let line = "x".repeat(99);
+        let output: String = (0..500).map(|i| format!("{i:04}{line}\n")).collect();
+        let capped = cap_log_output(output.clone());
+        assert!(capped.len() < output.len());
+        assert!(capped.starts_with("[showing the last "));
+        assert!(capped.ends_with(&format!("0499{line}\n")));
+        // The first kept line is whole: it starts right after the note.
+        let first = capped.lines().nth(1).unwrap();
+        assert_eq!(first.len(), 4 + 99);
+    }
+
+    #[test]
+    fn long_output_with_multibyte_characters_does_not_panic() {
+        let output = "é".repeat(MAX_LOG_CHARS);
+        let capped = cap_log_output(output);
+        assert!(capped.starts_with("[showing the last "));
+    }
+
+    #[test]
+    fn project_json_lists_wiki_titles_not_content() {
+        let project: types::Project = serde_yaml::from_str(
+            "name: Demo\npath: ''\nwiki:\n- title: Architecture\n  content: very long text\n",
+        )
+        .unwrap();
+        let value = project_json(&project);
+        assert_eq!(value["wiki"], serde_json::json!(["Architecture"]));
+        assert!(!value.to_string().contains("very long text"));
     }
 }
