@@ -393,28 +393,111 @@ pub fn deliver() -> Result<Delivery> {
         Some(Working) => return Ok(Delivery::Queued("the cowpoke is busy; it gets this when its turn ends".into())),
         _ => return Ok(Delivery::Queued("the cowpoke hasn't reported in yet".into())),
     }
+    // Typing over a draft glues the message onto it and sends both, so a
+    // message waits while anything is typed in the box.
+    if box_has_typing(&w.pane_id) {
+        return Ok(Delivery::Queued("something is typed in the cowpoke's box; it gets this once that's sent".into()));
+    }
     // Pending was read before the lock; another sender may have taken it.
     let Ok(body) = std::fs::read_to_string(&next) else { return Ok(Delivery::Empty) };
     let raw = next.file_name().is_some_and(|n| n.to_string_lossy().starts_with(RAW_PREFIX));
     let before = crate::signals::read_signal_any_age(&w.pane_id).map(|s| s.updated).unwrap_or(0);
     type_into(&w.pane_id, &body, raw)?;
-    // The cowpoke's UserPromptSubmit hook rewrites its signal once the prompt
-    // is in. If that hasn't happened, the Enter was lost: press it once more.
+    // Sent means the box emptied. If the Enter was lost, press it once more.
+    // Not confirmed: the message stays queued rather than being dropped.
     if !submitted(&w.pane_id, before) {
         let _ = Command::new("tmux").args(["send-keys", "-t", &w.pane_id, "Enter"]).output();
-        submitted(&w.pane_id, before);
+        if !submitted(&w.pane_id, before) {
+            return Ok(Delivery::Queued("couldn't confirm the cowpoke took it; it stays queued".into()));
+        }
     }
     let _ = std::fs::remove_file(&next);
     Ok(Delivery::Delivered)
 }
 
+/// The pane's screen with its colours, so dim placeholder text can be told apart.
+fn capture_screen(pane: &str) -> Option<String> {
+    let out = Command::new("tmux").args(["capture-pane", "-p", "-e", "-t", pane]).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn box_has_typing(pane: &str) -> bool {
+    capture_screen(pane).and_then(|s| typed_in_box(&s)).is_some_and(|t| !t.is_empty())
+}
+
+/// What is typed in Claude Code's input box: the lines between the last two
+/// horizontal rules, the first starting with `❯`. Dim text is Claude's own
+/// suggestion, not typing, and is left out. `None` when no box is on screen
+/// (a permission prompt, or a Claude that draws its box differently).
+pub fn typed_in_box(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let is_rule = |l: &str| {
+        let t = strip_sgr(l, true);
+        let t = t.trim();
+        t.starts_with('─') && t.chars().filter(|&c| c == '─').count() >= 10
+    };
+    let rules: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| is_rule(l)).map(|(i, _)| i).collect();
+    let (&bottom, &top) = (rules.last()?, rules.get(rules.len().checked_sub(2)?)?);
+    let inside = &lines[top + 1..bottom];
+    let first = strip_sgr(inside.first()?, false);
+    let first = first.trim_start().strip_prefix('❯')?;
+    let mut parts = vec![first.trim().to_string()];
+    parts.extend(inside[1..].iter().map(|l| strip_sgr(l, false).trim().to_string()));
+    Some(parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n"))
+}
+
+/// Drops ANSI colour codes, and with `keep_dim` false, the dim text too.
+fn strip_sgr(line: &str, keep_dim: bool) -> String {
+    let mut out = String::new();
+    let mut dim = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            let mut params = String::new();
+            for p in chars.by_ref() {
+                if p.is_ascii_alphabetic() {
+                    if p == 'm' {
+                        for n in params.split(';') {
+                            match n {
+                                "2" => dim = true,
+                                "" | "0" | "22" => dim = false,
+                                _ => {}
+                            }
+                        }
+                    }
+                    break;
+                }
+                params.push(p);
+            }
+            continue;
+        }
+        if keep_dim || !dim {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Whether the pane's signal has moved on from `before` (or left `waiting`)
 /// within a few seconds.
+/// Whether the message went in: the box emptied. Where no box can be read
+/// (a Claude that draws it differently), the hook's signal moving on is the
+/// best there is.
 fn submitted(pane: &str, before: u64) -> bool {
     for _ in 0..20 {
-        if let Some(s) = crate::signals::read_signal_any_age(pane) {
-            if s.updated > before || !matches!(s.status, crate::signals::SessionStatus::Waiting | crate::signals::SessionStatus::Idle) {
-                return true;
+        match capture_screen(pane).and_then(|s| typed_in_box(&s)) {
+            Some(typed) => {
+                if typed.is_empty() {
+                    return true;
+                }
+            }
+            None => {
+                if let Some(s) = crate::signals::read_signal_any_age(pane) {
+                    if s.updated > before || !matches!(s.status, crate::signals::SessionStatus::Waiting | crate::signals::SessionStatus::Idle) {
+                        return true;
+                    }
+                }
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -524,6 +607,41 @@ pub fn ensure_compact_worm() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    // Real captures (tmux capture-pane -p -e) of a cowpoke's input box.
+    const RULE: &str = "\x1b[38;5;244m────────────────────────────────────────\x1b[39m";
+    fn screen(prompt: &str) -> String {
+        format!("\x1b[39m❯ earlier message in the scrollback\nsome reply\n{RULE}\n{prompt}\n{RULE}\n\x1b[39m  ⏵⏵ auto mode on\n")
+    }
+
+    #[test]
+    fn an_empty_box_reads_empty() {
+        assert_eq!(typed_in_box(&screen("\x1b[38;5;246m❯ \x1b[39m")), Some(String::new()));
+    }
+
+    #[test]
+    fn a_dim_suggestion_is_not_typing() {
+        let s = screen("\x1b[39m❯ \x1b[2mTry\x1b[0m \x1b[2m\"create a util logging.py that…\"\x1b[0m");
+        assert_eq!(typed_in_box(&s), Some(String::new()));
+    }
+
+    #[test]
+    fn typed_text_is_seen_across_lines() {
+        assert_eq!(typed_in_box(&screen("\x1b[39m❯ hello there partner")), Some("hello there partner".into()));
+        assert_eq!(typed_in_box(&screen("\x1b[39m❯ first line\n  second line")), Some("first line\nsecond line".into()));
+    }
+
+    #[test]
+    fn a_titled_top_rule_still_counts() {
+        let s = format!("{RULE} My session ─\n\x1b[39m❯ draft\n{RULE}\nfooter\n");
+        assert_eq!(typed_in_box(&s), Some("draft".into()));
+    }
+
+    #[test]
+    fn no_box_on_screen_is_unknown() {
+        assert_eq!(typed_in_box("Do you want to proceed?\n❯ 1. Yes\n  2. No\n"), None);
+    }
+
 
     #[test]
     fn an_upload_takes_exactly_the_bytes_announced() {
