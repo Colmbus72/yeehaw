@@ -9,14 +9,17 @@
 //! {"type":"hello","barn":"smashed-air","name":"Dusty","state":"waiting"}
 //! {"type":"message","id":"…","t":1734200000,"from":"cam","text":"…"}
 //! {"type":"reply","id":"…","t":…,"text":"markdown"}
-//! {"type":"tool","id":"…","t":…,"name":"Bash","summary":"du -sh ~/Library"}
+//! {"type":"tool","id":"…","t":…,"name":"Bash","summary":"du -sh ~/Library",
+//!  "call":"toolu_…","detail":[["command","du -sh ~/Library"]]}
+//! {"type":"result","id":"…","t":…,"call":"toolu_…","text":"first lines…","error":false}
 //! {"type":"state","t":…,"state":"needs","ask":"Bash command …"}
 //! {"type":"compacted","t":…}
 //! {"type":"ping","t":…}
 //! ```
 //!
 //! `from` is the envelope's sender, or `window` for text typed straight into
-//! the cowpoke's tmux window. Thinking, tool results and Claude's own
+//! the cowpoke's tmux window. A tool's result is cut to its first lines, so it
+//! can be inspected without flooding the phone. Thinking and Claude's own
 //! bookkeeping records are left out.
 
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -65,6 +68,16 @@ pub fn events_from_line(line: &str) -> Vec<Value> {
             if rec["isMeta"] == true || rec["isCompactSummary"] == true {
                 return out;
             }
+            if let Some(blocks) = rec["message"]["content"].as_array() {
+                for (i, b) in blocks.iter().enumerate().filter(|(_, b)| b["type"] == "tool_result") {
+                    out.push(json!({"type":"result","id":format!("{uuid}:{i}"),"t":t,
+                        "call":b["tool_use_id"].as_str().unwrap_or(""),
+                        "text":result_excerpt(&b["content"]),"error":b["is_error"] == true}));
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
             // Claude Code marks who a turn came from; only a person's turns are
             // messages. Background-task notices and the like are not.
             if let Some(kind) = rec["origin"]["kind"].as_str() {
@@ -108,7 +121,8 @@ pub fn events_from_line(line: &str) -> Vec<Value> {
                     }
                     Some("tool_use") => {
                         let name = b["name"].as_str().unwrap_or("tool");
-                        out.push(json!({"type":"tool","id":id,"t":t,"name":short_tool(name),"summary":tool_summary(&b["input"])}));
+                        out.push(json!({"type":"tool","id":id,"t":t,"name":short_tool(name),"summary":tool_summary(&b["input"]),
+                            "call":b["id"].as_str().unwrap_or(""),"detail":tool_detail(&b["input"])}));
                     }
                     _ => {}
                 }
@@ -164,6 +178,57 @@ fn tool_summary(input: &Value) -> String {
         format!("{}…", one_line.chars().take(79).collect::<String>())
     } else {
         one_line
+    }
+}
+
+/// The inputs worth showing when a tool call is opened on the phone, in a
+/// fixed order. A file's content and an edit's text stay out, as in the summary.
+fn tool_detail(input: &Value) -> Value {
+    const KEYS: [&str; 13] = [
+        "description", "command", "file_path", "path", "pattern", "glob", "url", "query",
+        "subagent_type", "skill", "args", "prompt", "notebook_path",
+    ];
+    let pairs: Vec<Value> = KEYS
+        .iter()
+        .filter_map(|k| input[*k].as_str().map(|v| json!([k, clip(v, DETAIL_CHARS)])))
+        .collect();
+    Value::Array(pairs)
+}
+
+/// How much of a tool's result reaches the phone.
+const RESULT_LINES: usize = 30;
+const RESULT_CHARS: usize = 3000;
+const DETAIL_CHARS: usize = 1500;
+
+fn result_excerpt(content: &Value) -> String {
+    let full = match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| match b["type"].as_str() {
+                Some("text") => b["text"].as_str().map(str::to_string),
+                Some("image") => Some("[image]".to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    };
+    let lines: Vec<&str> = full.trim_end().lines().collect();
+    let mut text = lines.iter().take(RESULT_LINES).copied().collect::<Vec<_>>().join("\n");
+    let cut = lines.len() > RESULT_LINES;
+    text = clip(&text, RESULT_CHARS);
+    if cut && !text.ends_with('…') {
+        text.push_str("\n…");
+    }
+    text
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() > max {
+        format!("{}…", s.chars().take(max - 1).collect::<String>())
+    } else {
+        s.to_string()
     }
 }
 
@@ -327,6 +392,45 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_call_carries_its_id_and_the_inputs_worth_inspecting() {
+        let l = line(json!({"type":"assistant","uuid":"a1","timestamp":"2026-12-14T21:40:21.656Z",
+            "message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash",
+                "input":{"command":"du -sh ~/Library","description":"Size the library","timeout":5}}]}}));
+        let e = events_from_line(&l);
+        assert_eq!(e[0]["call"], "toolu_1");
+        assert_eq!(e[0]["detail"], json!([["description","Size the library"],["command","du -sh ~/Library"]]));
+    }
+
+    #[test]
+    fn a_files_content_is_never_part_of_the_detail() {
+        let l = line(json!({"type":"assistant","uuid":"a2","message":{"content":[{"type":"tool_use","id":"toolu_2","name":"Write",
+            "input":{"file_path":"/x/secret.txt","content":"hunter2"}}]}}));
+        let e = events_from_line(&l);
+        assert_eq!(e[0]["detail"], json!([["file_path","/x/secret.txt"]]));
+        assert!(!e[0].to_string().contains("hunter2"));
+    }
+
+    #[test]
+    fn a_tool_result_comes_through_short() {
+        let long = (1..=100).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let l = line(json!({"type":"user","uuid":"u9","timestamp":"2026-12-14T21:40:22Z","message":{"content":[
+            {"type":"tool_result","tool_use_id":"toolu_1","content":long},
+            {"type":"tool_result","tool_use_id":"toolu_2","is_error":true,"content":[{"type":"text","text":"nope"},{"type":"image","source":{}}]}
+        ]}}));
+        let e = events_from_line(&l);
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0]["type"], "result");
+        assert_eq!(e[0]["call"], "toolu_1");
+        assert_eq!(e[0]["error"], false);
+        let text = e[0]["text"].as_str().unwrap();
+        assert!(text.starts_with("line 1\nline 2"));
+        assert!(text.lines().count() <= RESULT_LINES + 1);
+        assert!(text.ends_with("…"));
+        assert_eq!(e[1]["text"], "nope\n[image]");
+        assert_eq!(e[1]["error"], true);
+    }
+
+    #[test]
     fn background_task_notices_are_left_out() {
         let marked = line(json!({"type":"user","uuid":"u5","origin":{"kind":"task-notification"},
             "message":{"content":"<task-notification>\n<task-id>abc</task-id>\n<status>completed</status>\n</task-notification>"}}));
@@ -362,13 +466,12 @@ mod tests {
     }
 
     #[test]
-    fn bookkeeping_and_tool_results_are_left_out() {
+    fn bookkeeping_is_left_out() {
         for rec in [
             json!({"type":"user","isMeta":true,"message":{"content":"<local-command-caveat>x"}}),
             json!({"type":"user","isCompactSummary":true,"message":{"content":"This session is being continued"}}),
             json!({"type":"user","message":{"content":"<command-name>/compact</command-name>"}}),
             json!({"type":"user","message":{"content":"<local-command-stdout>Compacted</local-command-stdout>"}}),
-            json!({"type":"user","message":{"content":[{"type":"tool_result","content":"secret file contents"}]}}),
             json!({"type":"attachment"}),
             json!({"type":"api-request-blob","message":{"content":[{"type":"text","text":"x"}]}}),
         ] {
