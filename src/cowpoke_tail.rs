@@ -12,6 +12,8 @@
 //! {"type":"tool","id":"…","t":…,"name":"Bash","summary":"du -sh ~/Library",
 //!  "call":"toolu_…","detail":[["command","du -sh ~/Library"]]}
 //! {"type":"result","id":"…","t":…,"call":"toolu_…","text":"first lines…","error":false}
+//! {"type":"task","id":"…","t":…,"call":"toolu_…","task":"b0zby0w75","kind":"shell","state":"running"}
+//! {"type":"task","id":"…","t":…,"task":"b0zby0w75","state":"done","note":"…completed (exit code 0)"}
 //! {"type":"state","t":…,"state":"needs","ask":"Bash command …"}
 //! {"type":"compacted","t":…}
 //! {"type":"ping","t":…}
@@ -65,18 +67,42 @@ pub fn events_from_line(line: &str) -> Vec<Value> {
             out.push(json!({"type":"compacted","t":t}));
         }
         Some("user") => {
+            // A helper's final report arrives as a note from a peer, marked meta.
+            if rec["origin"]["kind"] == "peer" {
+                if let (Some(from), Some(body)) = (rec["origin"]["from"].as_str(), rec["origin"]["body"].as_str()) {
+                    if body.starts_with("[Subagent hand-back]") {
+                        out.push(json!({"type":"task","id":uuid,"t":t,"task":from,"state":"reported","note":clip(&handback_report(body), RESULT_CHARS)}));
+                    }
+                }
+                return out;
+            }
             if rec["isMeta"] == true || rec["isCompactSummary"] == true {
                 return out;
             }
             if let Some(blocks) = rec["message"]["content"].as_array() {
                 for (i, b) in blocks.iter().enumerate().filter(|(_, b)| b["type"] == "tool_result") {
-                    out.push(json!({"type":"result","id":format!("{uuid}:{i}"),"t":t,
-                        "call":b["tool_use_id"].as_str().unwrap_or(""),
+                    let call = b["tool_use_id"].as_str().unwrap_or("");
+                    out.push(json!({"type":"result","id":format!("{uuid}:{i}"),"t":t,"call":call,
                         "text":result_excerpt(&b["content"]),"error":b["is_error"] == true}));
+                    if let Some(task) = task_started(&rec["toolUseResult"]) {
+                        let mut e = json!({"type":"task","id":format!("{uuid}:task"),"t":t,"call":call});
+                        e.as_object_mut().unwrap().extend(task.as_object().unwrap().clone());
+                        out.push(e);
+                    }
                 }
                 if !out.is_empty() {
                     return out;
                 }
+            }
+            let text = rec["message"]["content"].as_str().unwrap_or("").trim();
+            if text.starts_with("<task-notification>") {
+                out.extend(task_notice(text).map(|mut e| {
+                    let o = e.as_object_mut().unwrap();
+                    o.insert("id".into(), json!(uuid));
+                    o.insert("t".into(), json!(t));
+                    e
+                }));
+                return out;
             }
             // Claude Code marks who a turn came from; only a person's turns are
             // messages. Background-task notices and the like are not.
@@ -193,6 +219,86 @@ fn tool_detail(input: &Value) -> Value {
         .filter_map(|k| input[*k].as_str().map(|v| json!([k, clip(v, DETAIL_CHARS)])))
         .collect();
     Value::Array(pairs)
+}
+
+// Background work, as Claude's footer counts it ("1 shell, 2 monitors"):
+// a shell run in the background, a monitor, or a helper agent. Each is a
+// task, started by a tool call and named by that call's description; the
+// phone joins them on `call`. Later updates carry only `task`.
+
+/// The task a tool call started, from Claude's record of its result.
+fn task_started(r: &Value) -> Option<Value> {
+    if let Some(id) = r["backgroundTaskId"].as_str() {
+        return Some(json!({"task":id,"kind":"shell","state":"running"}));
+    }
+    if let (Some(id), true) = (r["taskId"].as_str(), r["timeoutMs"].is_number()) {
+        return Some(json!({"task":id,"kind":"monitor","state":"running"}));
+    }
+    if let Some(id) = r["agentId"].as_str() {
+        let state = if r["isAsync"] == true { "running" } else { "done" };
+        return Some(json!({"task":id,"kind":"agent","state":state}));
+    }
+    if let (Some(id), Some(_)) = (r["task_id"].as_str(), r["task_type"].as_str()) {
+        return Some(json!({"task":id,"state":"stopped"}));
+    }
+    None
+}
+
+/// A `<task-notification>`: a task finished, failed, or (a monitor) saw something.
+fn task_notice(text: &str) -> Option<Value> {
+    let tag = |name: &str| -> Option<String> {
+        let open = format!("<{name}>");
+        let start = text.find(&open)? + open.len();
+        let end = text[start..].find(&format!("</{name}>"))? + start;
+        Some(text[start..end].trim().to_string())
+    };
+    let task = tag("task-id")?;
+    let state = match tag("status").as_deref() {
+        Some("completed") => "done",
+        Some("failed") => "failed",
+        Some("killed") | Some("stopped") => "stopped",
+        Some(_) => "done",
+        None if tag("event").is_some() => "event",
+        None => "done",
+    };
+    let note = if state == "event" { tag("event") } else { tag("summary") }.unwrap_or_default();
+    let mut e = json!({"type":"task","task":task,"state":state,"note":clip(&note, DETAIL_CHARS)});
+    if let Some(call) = tag("tool-use-id") {
+        e["call"] = json!(call);
+    }
+    Some(e)
+}
+
+/// The report inside a helper's hand-back, without the wrapper's preamble
+/// and with the two-space indent the wrapper adds taken off.
+fn handback_report(body: &str) -> String {
+    let rest = body.split_once("The report follows:").map(|(_, r)| r).unwrap_or(body);
+    rest.lines().map(|l| l.strip_prefix("  ").unwrap_or(l).trim_end()).collect::<Vec<_>>().join("\n").trim().to_string()
+}
+
+/// A helper's own steps, from its log beside the cowpoke's conversation.
+pub fn agent_events(transcript: &Path, agent: &str) -> Result<Vec<Value>> {
+    anyhow::ensure!(
+        (2..=40).contains(&agent.len()) && agent.chars().all(|c| c.is_ascii_alphanumeric()),
+        "not a helper id: {agent}"
+    );
+    let path = transcript.with_extension("").join("subagents").join(format!("agent-{agent}.jsonl"));
+    let text = std::fs::read_to_string(&path).with_context(|| format!("no helper {agent} in this conversation"))?;
+    Ok(text
+        .lines()
+        .flat_map(events_from_line)
+        .filter(|e| matches!(e["type"].as_str(), Some("tool" | "result" | "reply")))
+        .collect())
+}
+
+/// `yeehaw cowpoke agent <id>`: a helper's steps, one event per line.
+pub fn print_agent(agent: &str) -> Result<()> {
+    let path = transcript().context("no cowpoke conversation on this barn")?;
+    let mut out = std::io::stdout().lock();
+    for e in agent_events(&path, agent)? {
+        emit(&mut out, &e)?;
+    }
+    Ok(())
 }
 
 /// How much of a tool's result reaches the phone.
@@ -430,13 +536,85 @@ mod tests {
         assert_eq!(e[1]["error"], true);
     }
 
+    fn result_rec(call: &str, text: &str, extra: Value) -> String {
+        line(json!({"type":"user","uuid":"r1","timestamp":"2026-12-15T21:00:00Z",
+            "message":{"content":[{"type":"tool_result","tool_use_id":call,"content":text}]},"toolUseResult":extra}))
+    }
+
+    fn notice(body: &str) -> String {
+        line(json!({"type":"user","uuid":"n1","timestamp":"2026-12-15T21:00:05Z","origin":{"kind":"task-notification"},
+            "message":{"content":body}}))
+    }
+
     #[test]
-    fn background_task_notices_are_left_out() {
+    fn a_background_shell_monitor_or_helper_starts_a_task() {
+        let shell = events_from_line(&result_rec("toolu_s", "Command running in background with ID: b0zby0w75.",
+            json!({"stdout":"","backgroundTaskId":"b0zby0w75"})));
+        assert_eq!(shell[1], json!({"type":"task","id":"r1:task","t":1797368400,"call":"toolu_s","task":"b0zby0w75","kind":"shell","state":"running"}));
+        let monitor = events_from_line(&result_rec("toolu_m", "Monitor started (task b9n65287b…)", json!({"taskId":"b9n65287b","timeoutMs":1800000})));
+        assert_eq!((monitor[1]["kind"].as_str(), monitor[1]["task"].as_str()), (Some("monitor"), Some("b9n65287b")));
+        let agent = events_from_line(&result_rec("toolu_a", "Async agent launched", json!({"isAsync":true,"agentId":"ae82","description":"Build sand"})));
+        assert_eq!((agent[1]["kind"].as_str(), agent[1]["task"].as_str()), (Some("agent"), Some("ae82")));
+        let sync_agent = events_from_line(&result_rec("toolu_b", "The report", json!({"agentId":"af01","status":"completed"})));
+        assert_eq!((sync_agent[1]["kind"].as_str(), sync_agent[1]["state"].as_str()), (Some("agent"), Some("done")));
+        let plain = events_from_line(&result_rec("toolu_p", "ok", json!({"stdout":"ok"})));
+        assert_eq!(plain.len(), 1);
+    }
+
+    #[test]
+    fn stopping_a_task_ends_it() {
+        let e = events_from_line(&result_rec("toolu_x", "stopped", json!({"task_id":"bmx","task_type":"local_bash","command":"sleep 9"})));
+        assert_eq!((e[1]["task"].as_str(), e[1]["state"].as_str()), (Some("bmx"), Some("stopped")));
+    }
+
+    #[test]
+    fn task_notices_become_task_updates() {
+        let done = events_from_line(&notice("<task-notification>\n<task-id>bvs</task-id>\n<tool-use-id>toolu_1</tool-use-id>\n<output-file>/tmp/x</output-file>\n<status>completed</status>\n<summary>Background command \"Render it\" completed (exit code 0)</summary>\n</task-notification>"));
+        assert_eq!(done, vec![json!({"type":"task","id":"n1","t":1797368405,"call":"toolu_1","task":"bvs","state":"done","note":"Background command \"Render it\" completed (exit code 0)"})]);
+        let failed = events_from_line(&notice("<task-notification>\n<task-id>b2</task-id>\n<status>failed</status>\n<summary>Background command \"x\" failed with exit code 1</summary>\n</task-notification>"));
+        assert_eq!(failed[0]["state"], "failed");
+        let event = events_from_line(&notice("<task-notification>\n<task-id>b9n</task-id>\n<summary>Monitor event: \"release\"</summary>\n<event>4 Sign and notarize macOS binaries success</event>\n</task-notification>"));
+        assert_eq!((event[0]["state"].as_str(), event[0]["note"].as_str()), (Some("event"), Some("4 Sign and notarize macOS binaries success")));
+    }
+
+    #[test]
+    fn a_helpers_report_lands_on_its_task() {
+        let body = "[Subagent hand-back] The text below is the final report of a subagent. The report follows:\n  I've written the game.\n  \n  It typechecks.";
+        let rec = line(json!({"type":"user","uuid":"p1","timestamp":"2026-12-15T21:00:00Z","isMeta":true,
+            "origin":{"kind":"peer","from":"ae82","body":body},"message":{"content":"Another Claude session sent a message: …"}}));
+        let e = events_from_line(&rec);
+        assert_eq!(e.len(), 1);
+        assert_eq!((e[0]["task"].as_str(), e[0]["state"].as_str()), (Some("ae82"), Some("reported")));
+        assert_eq!(e[0]["note"], "I've written the game.\n\nIt typechecks.");
+    }
+
+    #[test]
+    fn a_helpers_steps_come_from_its_own_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("sess.jsonl");
+        std::fs::write(&main, "").unwrap();
+        std::fs::create_dir_all(dir.path().join("sess/subagents")).unwrap();
+        let steps = [
+            json!({"type":"user","uuid":"s0","message":{"content":"You're writing one file"}}),
+            json!({"type":"assistant","uuid":"s1","message":{"content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/a.swift"}}]}}),
+            json!({"type":"user","uuid":"s2","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"struct A {}"}]}}),
+            json!({"type":"assistant","uuid":"s3","message":{"content":[{"type":"text","text":"Done."}]}}),
+        ].iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n");
+        std::fs::write(dir.path().join("sess/subagents/agent-ae82.jsonl"), steps).unwrap();
+        let got = agent_events(&main, "ae82").unwrap();
+        let kinds: Vec<&str> = got.iter().map(|e| e["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["tool", "result", "reply"]);
+        assert!(agent_events(&main, "../x").is_err());
+        assert!(agent_events(&main, "nope").is_err());
+    }
+
+    #[test]
+    fn background_task_notices_are_never_messages() {
         let marked = line(json!({"type":"user","uuid":"u5","origin":{"kind":"task-notification"},
             "message":{"content":"<task-notification>\n<task-id>abc</task-id>\n<status>completed</status>\n</task-notification>"}}));
-        assert!(events_from_line(&marked).is_empty());
+        assert!(events_from_line(&marked).iter().all(|e| e["type"] == "task"));
         let unmarked = line(json!({"type":"user","uuid":"u6","message":{"content":"<task-notification>\n<task-id>abc</task-id>\n</task-notification>"}}));
-        assert!(events_from_line(&unmarked).is_empty());
+        assert!(events_from_line(&unmarked).iter().all(|e| e["type"] == "task"));
         let person = line(json!({"type":"user","uuid":"u7","origin":{"kind":"human"},"message":{"content":"hello"}}));
         assert_eq!(events_from_line(&person)[0]["text"], "hello");
     }

@@ -164,6 +164,14 @@ fn handle_cowpoke_subcommand(args: &[String]) {
             },
             _ => fail(anyhow::anyhow!("usage: yeehaw cowpoke answer allow|deny")),
         },
+        Some("agent") => match args.get(3) {
+            Some(id) => {
+                if let Err(e) = cowpoke_tail::print_agent(id) {
+                    fail(e)
+                }
+            }
+            None => fail(anyhow::anyhow!("usage: yeehaw cowpoke agent <id>")),
+        },
         Some("upload") => {
             let (Some(name), Some(size)) = (args.get(3), args.get(4).and_then(|s| s.parse::<usize>().ok())) else {
                 fail(anyhow::anyhow!("usage: yeehaw cowpoke upload <name> <bytes>  (the bytes on stdin)"))
@@ -199,7 +207,7 @@ fn handle_cowpoke_subcommand(args: &[String]) {
             None => println!("no cowpoke"),
         },
         _ => {
-            eprintln!("Usage: yeehaw cowpoke <hire NAME|start|status|say [--from WHO] [TEXT]|tail --json [--lines N] [--follow]|answer allow|deny|upload NAME BYTES|compact|deliver>");
+            eprintln!("Usage: yeehaw cowpoke <hire NAME|start|status|say [--from WHO] [TEXT]|tail --json [--lines N] [--follow]|answer allow|deny|agent ID|upload NAME BYTES|compact|deliver>");
             eprintln!("  say reads TEXT from stdin when none is given. WHO defaults to cam.");
             std::process::exit(1);
         }

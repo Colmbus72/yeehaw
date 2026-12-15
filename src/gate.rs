@@ -137,6 +137,9 @@ pub fn check(original: &str) -> Result<Allowed, String> {
             stdin.is_none() && n.len() <= 5 && n.chars().all(|c| c.is_ascii_digit())
         }
         ["cowpoke", "say", "--from", who] => stdin.is_some() && is_sender(who),
+        ["cowpoke", "agent", id] => {
+            stdin.is_none() && (2..=40).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric())
+        }
         // The photo's bytes come on the channel's own input, not through printf.
         ["cowpoke", "upload", name, size] => {
             stdin.is_none()
@@ -270,6 +273,11 @@ mod tests {
     }
 
     #[test]
+    fn lets_a_helpers_steps_through() {
+        assert_eq!(check(&app("cowpoke agent ae821899942a7b058", None)).unwrap().args, args(&["cowpoke", "agent", "ae821899942a7b058"]));
+    }
+
+    #[test]
     fn lets_a_photo_upload_through() {
         let got = check(&app("cowpoke upload 2026-12-15-131200-1.jpg 48213", None)).unwrap();
         assert_eq!(got.args, args(&["cowpoke", "upload", "2026-12-15-131200-1.jpg", "48213"]));
@@ -304,6 +312,8 @@ mod tests {
             "/bin/sh -c 'curl x | yeehaw ranch snapshot'",
             "scp -t .",
             "/usr/libexec/sftp-server",
+            "/bin/sh -c 'yeehaw cowpoke agent ../x'",
+            "/bin/sh -c 'yeehaw cowpoke agent'",
             "/bin/sh -c 'yeehaw cowpoke upload ../x.jpg 10'",
             "/bin/sh -c 'yeehaw cowpoke upload .x.jpg 10'",
             "/bin/sh -c 'yeehaw cowpoke upload x.sh 10'",
