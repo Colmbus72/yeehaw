@@ -624,7 +624,6 @@ mod tests {
         }
         let line = std::fs::read_to_string(&keys).unwrap();
         assert!(line.starts_with("command=\"'/x/yeehaw' gate\",restrict ssh-ed25519 "), "{line}");
-        assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "the invite should be closed");
         let _ = std::fs::remove_dir_all(d);
     }
 

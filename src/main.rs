@@ -118,7 +118,7 @@ fn handle_cowpoke_subcommand(args: &[String]) {
             None => fail(anyhow::anyhow!("no cowpoke hired on this barn: yeehaw cowpoke hire <name>")),
         },
         Some("say") => {
-            let mut from = "cam".to_string();
+            let mut from = cowpoke::OWNER.to_string();
             let mut words: Vec<String> = Vec::new();
             let mut rest = args[3..].iter();
             while let Some(a) = rest.next() {
