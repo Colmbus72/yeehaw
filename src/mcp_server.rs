@@ -35,8 +35,8 @@ Vocabulary maps to real things the user owns:\n\
 - Ranch Hands — infrastructure automation runners (k8s, terraform); discover and sync resources from them.\n\
 - Worms — scheduled jobs / cron triggers.\n\
 - Trails — multi-step automations the user has saved.\n\n\
-Default to list_projects / get_project / list_barns / list_herds early in any task that touches the user's own systems. The yeehaw-project-setup prompt is available for configuring a new project's metadata and wiki.\n\n\
-To connect the user's iPhone (the Cowpoke app) to this machine, run `yeehaw invite --show` in the background: it checks Remote Login, opens a QR code on this screen and waits up to 10 minutes. It uses Tailscale when that's running, otherwise this network's address; if the phone reaches this machine some other way (a hostname, a mapped port), pass --host and --ssh-port. Tell the user to scan it with the iPhone's camera; it prints \"joined\" when the phone is in. Don't paste the code or its link into the chat.";
+Start with list_projects or list_barns in any task that touches the user's own systems. get_project gives a project's livestock and its wiki section titles; read only the sections you need with get_wiki_section. The yeehaw-project-setup prompt is available for configuring a new project's metadata and wiki.\n\n\
+To connect the user's iPhone (the Cowpoke app) to this machine, read `yeehaw invite --help` first.";
 
 // ============================================================================
 // Parameter structs
@@ -124,6 +124,14 @@ struct ReadLogsParams {
     lines: Option<u32>,
     /// Grep pattern to filter logs
     pattern: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ListLivestockParams {
+    /// Only this project's livestock
+    project: Option<String>,
+    /// Only livestock on this barn ("local" for this machine)
+    barn: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -480,9 +488,84 @@ fn ok_text(text: &str) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![Content::text(text)]))
 }
 
+// Compact, not pretty: every result lands in the model's context, and the
+// indentation of a pretty print is pure cost there.
 fn ok_json<T: Serialize>(val: &T) -> Result<CallToolResult, McpError> {
-    let text = serde_json::to_string_pretty(val).unwrap_or_default();
+    let text = serde_json::to_string(val).unwrap_or_default();
     ok_text(&text)
+}
+
+/// A project as the MCP tools show it: the wiki as section titles only.
+/// The wiki is most of a project's size (30k of Granary Pages' 34k characters),
+/// and get_wiki_section reads a section when one is needed.
+fn project_json(project: &types::Project) -> serde_json::Value {
+    let mut value = serde_json::to_value(project).unwrap_or_default();
+    if let Some(obj) = value.as_object_mut() {
+        let titles: Vec<&str> = project.wiki.iter().map(|s| s.title.as_str()).collect();
+        obj.insert("wiki".into(), serde_json::json!(titles));
+    }
+    value
+}
+
+/// A project as list_projects shows it. The summary is cut to its first
+/// sentence and livestock read `name@barn`, since several projects run a
+/// livestock of the same name on different machines.
+fn project_list_entry(project: &types::Project) -> serde_json::Value {
+    serde_json::json!({
+        "name": project.name,
+        "summary": project.summary.as_deref().map(|s| first_sentence(s, 200)),
+        "livestock": project.livestock.iter()
+            .map(|l| format!("{}@{}", l.name, config::barn_label(l)))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// Text up to the end of its first sentence, and never more than `max` characters.
+fn first_sentence(text: &str, max: usize) -> String {
+    let end = text.find(". ").map(|i| i + 1).unwrap_or(text.len());
+    let sentence = &text[..end];
+    if sentence.chars().count() <= max {
+        return sentence.to_string();
+    }
+    let cut: String = sentence.chars().take(max).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// The keys of an env file, without values, comments or blank lines.
+fn env_keys(content: &str) -> String {
+    content.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.split('=').next())
+        .map(|k| k.trim_start_matches("export ").trim())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Most characters of log output a tool returns. A log read asked for a few
+/// hundred lines has come back at 40k+ characters, most of it stack traces.
+const MAX_LOG_CHARS: usize = 20_000;
+
+/// Keep the end of `output` (the newest lines) within MAX_LOG_CHARS, cut at a
+/// line start, and say that it was cut.
+fn cap_log_output(output: String) -> String {
+    if output.len() <= MAX_LOG_CHARS {
+        return output;
+    }
+    let mut start = output.len() - MAX_LOG_CHARS;
+    while !output.is_char_boundary(start) {
+        start += 1;
+    }
+    let kept = match output[start..].find('\n') {
+        Some(i) => &output[start + i + 1..],
+        None => &output[start..],
+    };
+    format!(
+        "[showing the last {} of {} characters; ask for fewer lines or a narrower pattern to see more]\n{}",
+        kept.len(),
+        output.len(),
+        kept
+    )
 }
 
 fn err_text(text: &str) -> Result<CallToolResult, McpError> {
@@ -516,25 +599,38 @@ impl YeehawServer {
 
     // === Project Tools ===
 
-    #[tool(description = "List all Yeehaw projects")]
+    #[tool(description = "List all Yeehaw projects: name, one-line summary, and livestock as name@barn. get_project has the rest")]
     async fn list_projects(&self) -> Result<CallToolResult, McpError> {
         let projects = config::load_projects();
-        let simplified: Vec<serde_json::Value> = projects.iter().map(|p| {
-            serde_json::json!({
-                "name": p.name,
-                "path": p.path,
-                "summary": p.summary,
-                "color": p.color,
-                "livestock": p.livestock.iter().map(|l| &l.name).collect::<Vec<_>>(),
-            })
-        }).collect();
+        let simplified: Vec<serde_json::Value> = projects.iter().map(project_list_entry).collect();
         ok_json(&simplified)
     }
 
-    #[tool(description = "Get details of a specific project including its livestock")]
+    #[tool(description = "List livestock (deployments) across all projects, optionally only one project's or one barn's: project, name, barn, path, and whether logs and env are configured")]
+    async fn list_livestock(&self, params: Parameters<ListLivestockParams>) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let barn_filter = p.barn.as_deref().map(config::canonical_barn_name);
+        let rows: Vec<serde_json::Value> = config::load_projects().iter()
+            .filter(|proj| p.project.as_deref().map_or(true, |name| proj.name == name))
+            .flat_map(|proj| proj.livestock.iter().map(move |l| (proj, l)))
+            .filter(|(_, l)| barn_filter.as_deref().map_or(true, |b| config::canonical_barn_name(config::barn_label(l)) == b))
+            .map(|(proj, l)| serde_json::json!({
+                "project": proj.name,
+                "name": l.name,
+                "barn": config::barn_label(l),
+                "path": l.path,
+                "logs": l.log_path.is_some(),
+                "env": l.env_path.is_some(),
+                "trails": l.trails,
+            }))
+            .collect();
+        ok_json(&rows)
+    }
+
+    #[tool(description = "Get a project: its livestock (deployments), herds, and wiki section titles. Read a wiki section with get_wiki_section")]
     async fn get_project(&self, params: Parameters<NameParam>) -> Result<CallToolResult, McpError> {
         match find_project(&params.0.name) {
-            Some(project) => ok_json(&project),
+            Some(project) => ok_json(&project_json(&project)),
             None => err_text(&format!("Project '{}' not found", params.0.name)),
         }
     }
@@ -569,7 +665,7 @@ impl YeehawServer {
         if let Some(color) = p.color { project.color = Some(color); }
         if let Some(path) = p.path { project.path = path; }
         match config::save_project(&mut project) {
-            Ok(()) => ok_json(&project),
+            Ok(()) => ok_json(&project_json(&project)),
             Err(e) => err_text(&format!("Failed: {}", e)),
         }
     }
@@ -654,7 +750,7 @@ impl YeehawServer {
         } else {
             read_local_logs(&full_path, lines, p.pattern.as_deref())
         };
-        ok_text(&output)
+        ok_text(&cap_log_output(output))
     }
 
     #[tool(description = "Read environment config from a livestock deployment")]
@@ -674,17 +770,20 @@ impl YeehawServer {
         };
         let full_path = if env_path.starts_with('/') { env_path } else { format!("{}/{}", livestock.path, env_path) };
         let show_values = p.show_values.unwrap_or(false);
-
-        match std::fs::read_to_string(&full_path) {
-            Ok(content) => {
-                if show_values { ok_text(&content) } else {
-                    let keys: Vec<String> = content.lines()
-                        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
-                        .filter_map(|l| l.split('=').next().map(|k| k.to_string()))
-                        .collect();
-                    ok_text(&keys.join("\n"))
-                }
+        // Same barn resolution as read_livestock_logs: a livestock on another
+        // barn has its env file there, not on this machine's disk.
+        let barn = config::resolve_livestock_barn(livestock).and_then(find_barn);
+        let content = match barn.filter(|b| !config::barn_is_this_machine(b)) {
+            Some(barn) => {
+                let cmd = format!("cat {}", crate::tmux::shell_escape(&full_path));
+                crate::ssh::run(&barn, &cmd, crate::ssh::Opts { batch: true, ..Default::default() })
+                    .map_err(|e| e.to_string())
             }
+            None => std::fs::read_to_string(&full_path).map_err(|e| e.to_string()),
+        };
+        match content {
+            Ok(content) if show_values => ok_text(&content),
+            Ok(content) => ok_text(&env_keys(&content)),
             Err(e) => err_text(&format!("Failed to read env: {}", e)),
         }
     }
@@ -940,9 +1039,9 @@ impl YeehawServer {
             let output = std::process::Command::new("sh").args(["-c", &cmd]).output()
                 .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
                 .unwrap_or_else(|e| format!("Failed: {}", e));
-            ok_text(&output)
+            ok_text(&cap_log_output(output))
         } else {
-            ok_text(&read_remote_output(&barn, &cmd))
+            ok_text(&cap_log_output(read_remote_output(&barn, &cmd)))
         }
     }
 
@@ -2503,5 +2602,60 @@ mod tests {
             assert_eq!(sh_capture(&script, Some(Path::new("/home/nobody")), None), "2",
                 "{value:?} did not stay one word per escaper");
         }
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+
+    #[test]
+    fn first_sentence_stops_at_the_first_full_stop_and_the_limit() {
+        assert_eq!(first_sentence("One. Two.", 200), "One.");
+        assert_eq!(first_sentence("No stop at all", 200), "No stop at all");
+        assert_eq!(first_sentence("v1.2 is out", 200), "v1.2 is out");
+        assert_eq!(first_sentence("ééééé", 3), "ééé…");
+    }
+
+    #[test]
+    fn env_keys_lists_names_only() {
+        let env = "# comment\nAPP_KEY=secret\n\nexport DB_HOST=127.0.0.1\n  MAIL=x=y\n";
+        assert_eq!(env_keys(env), "APP_KEY\nDB_HOST\nMAIL");
+    }
+
+    #[test]
+    fn short_log_output_is_untouched() {
+        assert_eq!(cap_log_output("a\nb\n".to_string()), "a\nb\n");
+    }
+
+    #[test]
+    fn long_log_output_keeps_the_newest_whole_lines() {
+        let line = "x".repeat(99);
+        let output: String = (0..500).map(|i| format!("{i:04}{line}\n")).collect();
+        let capped = cap_log_output(output.clone());
+        assert!(capped.len() < output.len());
+        assert!(capped.starts_with("[showing the last "));
+        assert!(capped.ends_with(&format!("0499{line}\n")));
+        // The first kept line is whole: it starts right after the note.
+        let first = capped.lines().nth(1).unwrap();
+        assert_eq!(first.len(), 4 + 99);
+    }
+
+    #[test]
+    fn long_output_with_multibyte_characters_does_not_panic() {
+        let output = "é".repeat(MAX_LOG_CHARS);
+        let capped = cap_log_output(output);
+        assert!(capped.starts_with("[showing the last "));
+    }
+
+    #[test]
+    fn project_json_lists_wiki_titles_not_content() {
+        let project: types::Project = serde_yaml::from_str(
+            "name: Demo\npath: ''\nwiki:\n- title: Architecture\n  content: very long text\n",
+        )
+        .unwrap();
+        let value = project_json(&project);
+        assert_eq!(value["wiki"], serde_json::json!(["Architecture"]));
+        assert!(!value.to_string().contains("very long text"));
     }
 }
