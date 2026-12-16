@@ -30,7 +30,41 @@ EVENT="${3:-}"
 PANE_ID="${TMUX_PANE:-unknown}"
 SIGNAL_DIR="$RANCH_DIR/session-signals"
 SIGNAL_FILE="$SIGNAL_DIR/${PANE_ID//[^a-zA-Z0-9]/_}.json"
+# The question Claude is asking (AskUserQuestion) while its dialog is open, so
+# the phone can offer the real choices. Claude writes the call to its
+# transcript only once it's answered, so this is the one place it can be read.
+ASK_FILE="$SIGNAL_DIR/${PANE_ID//[^a-zA-Z0-9]/_}.ask"
 NOW=$(date +%s)
+
+# Claude sends the hook's input as JSON on stdin. Only short, known fields are
+# logged: never the prompt, never a tool's input. tool_name, cwd and session_id
+# all sit near the start of the object, so the first 4KB is enough for them; a
+# question's options need more.
+INPUT=""
+if [ -n "$EVENT" ] && [ ! -t 0 ]; then
+  if [ "$EVENT" = "PreToolUse" ]; then
+    INPUT=$(head -c 65536 2>/dev/null)
+  else
+    INPUT=$(head -c 4096 2>/dev/null)
+  fi
+fi
+field() {
+  printf '%s' "$INPUT" | grep -o "\"$1\" *: *\"[^\"]*\"" | head -n 1 \
+    | sed -e 's/^[^:]*: *"//' -e 's/"$//' -e 's/\\*$//'
+}
+TOOL=$(field tool_name)
+
+if [ "$TOOL" = "AskUserQuestion" ]; then
+  if [ "$EVENT" = "PreToolUse" ]; then
+    mkdir -p "$SIGNAL_DIR"
+    (umask 077 && printf '%s' "$INPUT" > "$ASK_FILE.tmp") && mv -f "$ASK_FILE.tmp" "$ASK_FILE"
+  elif [ "$EVENT" = "PostToolUse" ]; then
+    rm -f "$ASK_FILE"
+  fi
+fi
+if [ "$EVENT" = "SessionStart" ] || [ "$STATUS" = "ended" ]; then
+  rm -f "$ASK_FILE"
+fi
 
 # PostToolUse fires after every tool call. It only means something when it ends
 # a wait on a permission prompt, so anything else leaves no trace.
@@ -57,19 +91,7 @@ fi
 
 [ -n "$EVENT" ] || exit 0
 
-# Claude sends the hook's input as JSON on stdin. Only short, known fields are
-# kept: never the prompt, never a tool's input. tool_name, cwd and session_id
-# all sit near the start of the object, so the first 4KB is enough.
-INPUT=""
-if [ ! -t 0 ]; then
-  INPUT=$(head -c 4096 2>/dev/null)
-fi
-field() {
-  printf '%s' "$INPUT" | grep -o "\"$1\" *: *\"[^\"]*\"" | head -n 1 \
-    | sed -e 's/^[^:]*: *"//' -e 's/"$//' -e 's/\\*$//'
-}
 LINE="{\"v\":1,\"t\":$NOW,\"pane\":\"$PANE_ID\",\"event\":\"$EVENT\",\"status\":\"$STATUS\""
-TOOL=$(field tool_name)
 CWD=$(field cwd)
 SID=$(field session_id)
 [ -n "$TOOL" ] && LINE="$LINE,\"tool\":\"$TOOL\""
@@ -118,8 +140,14 @@ pub fn install_hook_script() -> anyhow::Result<PathBuf> {
 }
 
 /// Check if hook script exists
+#[cfg(test)]
 pub fn hook_script_exists() -> bool {
     hook_script_path().exists()
+}
+
+/// Whether the installed hook script is this version's.
+pub fn hook_script_current() -> bool {
+    fs::read(hook_script_path()).is_ok_and(|b| b == HOOK_SCRIPT_CONTENT.as_bytes())
 }
 
 /// One entry in an event's hook list.
@@ -277,6 +305,23 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o755, "the hook must be executable to be a hook");
+        });
+    }
+
+    /// Running sessions call the script by path, so an older one left by a
+    /// previous yeehaw is replaced, and the new hook reaches them at once.
+    #[test]
+    fn an_older_hook_script_is_replaced() {
+        crate::testing::with_temp_ranch(|_| {
+            crate::config::ensure_config_dirs();
+            let path = super::hook_script_path();
+            std::fs::write(&path, "#!/bin/bash\n# an older yeehaw's hook\n").unwrap();
+            assert!(!super::hook_script_current());
+
+            crate::config::ensure_config_dirs();
+
+            assert!(super::hook_script_current());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), super::HOOK_SCRIPT_CONTENT);
         });
     }
 
@@ -536,6 +581,44 @@ mod tests {
                 "approving the prompt should put the session back to work",
             );
             assert_eq!(event_lines(dir).len(), 2);
+        });
+    }
+
+    /// Claude writes an AskUserQuestion call to its transcript only once it's
+    /// answered, so the hook keeps the open question beside the signal for
+    /// the phone, and drops it once it's answered. Other tools leave it be:
+    /// a helper's tool calls fire hooks in the same pane while it's open.
+    #[test]
+    fn an_open_question_is_kept_until_it_is_answered() {
+        crate::testing::with_temp_ranch(|ranch| {
+            crate::config::ensure_config_dirs();
+            let dir = ranch.dir.path();
+            let ask = dir.join("session-signals/_7.ask");
+            let options: Vec<String> = (0..4)
+                .map(|i| format!(r#"{{"label":"Choice {i}","description":"{}"}}"#, "long words ".repeat(120)))
+                .collect();
+            let input = format!(
+                r#"{{"session_id":"s1","hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":{{"questions":[{{"question":"Which?","header":"Pick","multiSelect":false,"options":[{}]}}]}},"tool_use_id":"toolu_01abc"}}"#,
+                options.join(",")
+            );
+            assert!(input.len() > 4096, "a question longer than the 4KB the other events read");
+            run_hook(dir, "working", "PreToolUse", &input);
+            let saved = std::fs::read_to_string(&ask).expect("the question is kept");
+            assert_eq!(saved, input);
+            let log = std::fs::read_dir(dir.join("events")).unwrap().flatten()
+                .map(|e| std::fs::read_to_string(e.path()).unwrap()).collect::<String>();
+            assert!(!log.contains("Choice"), "the question leaked into the event log");
+
+            run_hook(dir, "working", "PreToolUse", r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#);
+            run_hook(dir, "working", "PostToolUse", r#"{"tool_name":"Bash"}"#);
+            assert!(ask.exists(), "another tool call dropped the open question");
+
+            run_hook(dir, "working", "PostToolUse", r#"{"tool_name":"AskUserQuestion","tool_use_id":"toolu_01abc"}"#);
+            assert!(!ask.exists(), "the answered question is still on file");
+
+            run_hook(dir, "working", "PreToolUse", &input);
+            run_hook(dir, "waiting", "SessionStart", "{}");
+            assert!(!ask.exists(), "a restarted session keeps an old question");
         });
     }
 

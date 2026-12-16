@@ -137,6 +137,14 @@ pub fn check(original: &str) -> Result<Allowed, String> {
             stdin.is_none() && n.len() <= 5 && n.chars().all(|c| c.is_ascii_digit())
         }
         ["cowpoke", "say", "--from", who] => stdin.is_some() && is_sender(who),
+        // Picks answers to the cowpoke's open question; typed answers come on
+        // stdin, one line per `o`, and only then.
+        ["cowpoke", "choose", call, picks] => {
+            crate::cowpoke_ask::valid_call(call)
+                && crate::cowpoke_ask::valid_spec(picks)
+                && stdin.is_some() == picks.contains('o')
+                && stdin.as_ref().is_none_or(|t| t.len() <= 4 * crate::cowpoke_ask::MAX_QUESTIONS * crate::cowpoke_ask::MAX_OTHER_CHARS)
+        }
         ["cowpoke", "agent", id] => {
             stdin.is_none() && (2..=40).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric())
         }
@@ -303,6 +311,31 @@ mod tests {
         let got = check(&app("cowpoke say --from 'alex'", Some(text))).unwrap();
         assert_eq!(got.args, args(&["cowpoke", "say", "--from", "alex"]));
         assert_eq!(got.stdin.as_deref(), Some(text));
+    }
+
+    #[test]
+    fn lets_a_questions_answers_through() {
+        let got = check(&app("cowpoke choose 'toolu_01MG982FoEyNtyHr3zVYrZVe' '2/1,3'", None)).unwrap();
+        assert_eq!(got.args, args(&["cowpoke", "choose", "toolu_01MG982FoEyNtyHr3zVYrZVe", "2/1,3"]));
+        assert_eq!(got.stdin, None);
+        let text = "it's $HOME; `id`";
+        let got = check(&app("cowpoke choose 'toolu_01MG982FoEyNtyHr3zVYrZVe' '1,o/2'", Some(text))).unwrap();
+        assert_eq!(got.stdin.as_deref(), Some(text));
+        for bad in [
+            app("cowpoke choose toolu_01MG982FoEyNtyHr3zVYrZVe 2", Some("text without an o")),
+            app("cowpoke choose toolu_01MG982FoEyNtyHr3zVYrZVe o", None),
+            app("cowpoke choose toolu_01MG982FoEyNtyHr3zVYrZVe 0", None),
+            app("cowpoke choose toolu_01MG982FoEyNtyHr3zVYrZVe 12", None),
+            app("cowpoke choose toolu_01MG982FoEyNtyHr3zVYrZVe '1 2'", None),
+            app("cowpoke choose toolu_01MG982FoEyNtyHr3zVYrZVe 1/2/3/4/1", None),
+            app("cowpoke choose 'toolu_01;id' 1", None),
+            app("cowpoke choose ../toolu_01MG 1", None),
+            app("cowpoke choose toolu_01MG982FoEyNtyHr3zVYrZVe", None),
+            app("cowpoke choose toolu_01MG982FoEyNtyHr3zVYrZVe 1 2", None),
+            app("cowpoke choose toolu_01MG982FoEyNtyHr3zVYrZVe o", Some(&"x".repeat(9000))),
+        ] {
+            assert!(check(&bad).is_err(), "should refuse: {bad}");
+        }
     }
 
     #[test]

@@ -15,6 +15,10 @@
 //! {"type":"task","id":"…","t":…,"call":"toolu_…","task":"b0zby0w75","kind":"shell","state":"running"}
 //! {"type":"task","id":"…","t":…,"task":"b0zby0w75","state":"done","note":"…completed (exit code 0)"}
 //! {"type":"state","t":…,"state":"needs","ask":"Bash command …"}
+//! {"type":"question","id":"ask:toolu_…","t":…,"call":"toolu_…","questions":[{"question":"Which fruit?",
+//!  "header":"Fruit","multiSelect":false,"options":[{"label":"Apple","description":"…"}]}]}
+//! {"type":"answer","id":"answer:toolu_…","t":…,"call":"toolu_…","answers":[{"question":"Which fruit?",
+//!  "header":"Fruit","answer":"Apple"}]}
 //! {"type":"compacted","t":…}
 //! {"type":"ping","t":…}
 //! ```
@@ -23,7 +27,13 @@
 //! the cowpoke's tmux window. A tool's result is cut to its first lines, so it
 //! can be inspected without flooding the phone. Thinking and Claude's own
 //! bookkeeping records are left out.
+//!
+//! A `question` is Claude's multiple-choice question (AskUserQuestion) while
+//! its dialog is open; `yeehaw cowpoke choose` answers it. It comes from the
+//! hook, not the transcript (see `cowpoke_ask`), and the `answer` follows from
+//! the transcript once it's answered, here or in the window.
 
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -84,6 +94,9 @@ pub fn events_from_line(line: &str) -> Vec<Value> {
                     let call = b["tool_use_id"].as_str().unwrap_or("");
                     out.push(json!({"type":"result","id":format!("{uuid}:{i}"),"t":t,"call":call,
                         "text":result_excerpt(&b["content"]),"error":b["is_error"] == true}));
+                    if let Some(answer) = crate::cowpoke_ask::answer_event(call, &rec["toolUseResult"], t) {
+                        out.push(answer);
+                    }
                     if let Some(task) = task_started(&rec["toolUseResult"]) {
                         let mut e = json!({"type":"task","id":format!("{uuid}:task"),"t":t,"call":call});
                         e.as_object_mut().unwrap().extend(task.as_object().unwrap().clone());
@@ -198,6 +211,7 @@ fn tool_summary(input: &Value) -> String {
     let pick = ["description", "summary", "command", "file_path", "pattern", "url", "query", "path", "prompt"]
         .iter()
         .find_map(|k| input[*k].as_str())
+        .or_else(|| input["questions"][0]["question"].as_str())
         .unwrap_or("");
     let one_line = pick.split_whitespace().collect::<Vec<_>>().join(" ");
     if one_line.chars().count() > 80 {
@@ -214,10 +228,17 @@ fn tool_detail(input: &Value) -> Value {
         "description", "summary", "to", "command", "file_path", "path", "pattern", "glob", "url", "query",
         "subagent_type", "skill", "args", "prompt", "message", "notebook_path",
     ];
-    let pairs: Vec<Value> = KEYS
+    let mut pairs: Vec<Value> = KEYS
         .iter()
         .filter_map(|k| input[*k].as_str().map(|v| json!([k, clip(v, DETAIL_CHARS)])))
         .collect();
+    // A multiple-choice question: each question with its options.
+    for q in input["questions"].as_array().into_iter().flatten() {
+        let labels: Vec<&str> = q["options"].as_array().into_iter().flatten().filter_map(|o| o["label"].as_str()).collect();
+        if let Some(text) = q["question"].as_str() {
+            pairs.push(json!(["question", clip(&format!("{text}\n{}", labels.join(" / ")), DETAIL_CHARS)]));
+        }
+    }
     Value::Array(pairs)
 }
 
@@ -342,14 +363,35 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
-/// The cowpoke's state, and the permission prompt's text when it needs you.
-fn current_state() -> (String, Option<String>) {
+/// The cowpoke's state, the permission prompt's text when it needs you, and
+/// its pane.
+fn current_state() -> (String, Option<String>, Option<String>) {
     let windows = tmux::list_yeehaw_windows();
-    let Some(w) = cowpoke::find_window(&windows) else { return ("asleep".into(), None) };
+    let Some(w) = cowpoke::find_window(&windows) else { return ("asleep".into(), None, None) };
+    let pane = Some(w.pane_id.clone());
     match crate::signals::read_signal_any_age(&w.pane_id).map(|s| s.status) {
-        Some(SessionStatus::Working) => ("working".into(), None),
-        Some(SessionStatus::Needs) => ("needs".into(), prompt_text(&w.pane_id)),
-        _ => ("waiting".into(), None),
+        Some(SessionStatus::Working) => ("working".into(), None, pane),
+        Some(SessionStatus::Needs) => ("needs".into(), prompt_text(&w.pane_id), pane),
+        _ => ("waiting".into(), None, pane),
+    }
+}
+
+/// The multiple-choice question open in the cowpoke's window, if any. The
+/// dialog shows while Claude works or waits on you; one whose answer is
+/// already in the transcript is over.
+fn open_question(state: &str, pane: Option<&str>, answered: &HashSet<String>) -> Option<crate::cowpoke_ask::Pending> {
+    if state != "working" && state != "needs" {
+        return None;
+    }
+    crate::cowpoke_ask::pending(pane?).filter(|p| !answered.contains(&p.call))
+}
+
+/// Calls whose results have come back.
+fn note_results(events: &[Value], answered: &mut HashSet<String>) {
+    for e in events.iter().filter(|e| e["type"] == "result") {
+        if let Some(call) = e["call"].as_str() {
+            answered.insert(call.to_string());
+        }
     }
 }
 
@@ -371,7 +413,8 @@ fn prompt_text(pane: &str) -> Option<String> {
 pub fn tail(lines: usize, follow: bool) -> Result<()> {
     let name = cowpoke::hired().map(|c| c.name).context("no cowpoke hired on this barn")?;
     let barn = crate::config::this_machine_label().unwrap_or_default();
-    let (mut state, mut ask) = current_state();
+    let (mut state, mut ask, pane) = current_state();
+    let mut answered = HashSet::new();
     let mut out = std::io::stdout().lock();
     emit(&mut out, &json!({"type":"hello","barn":barn,"name":name,"state":state}))?;
 
@@ -386,7 +429,13 @@ pub fn tail(lines: usize, follow: bool) -> Result<()> {
         for e in events.iter().skip(events.len().saturating_sub(lines)) {
             emit(&mut out, e)?;
         }
+        note_results(&events, &mut answered);
         offset = end;
+    }
+    // The question last sent, so each is sent once.
+    let mut asked = open_question(&state, pane.as_deref(), &answered);
+    if let Some(q) = &asked {
+        emit(&mut out, &crate::cowpoke_ask::question_event(q, now()))?;
     }
     if ask.is_some() || state != "waiting" {
         emit(&mut out, &json!({"type":"state","t":now(),"state":state,"ask":ask}))?;
@@ -409,9 +458,15 @@ pub fn tail(lines: usize, follow: bool) -> Result<()> {
             for e in &events {
                 emit(&mut out, e)?;
             }
+            note_results(&events, &mut answered);
             offset = end;
         }
-        let (s, a) = current_state();
+        let (s, a, pane) = current_state();
+        let q = open_question(&s, pane.as_deref(), &answered);
+        if let Some(q) = q.as_ref().filter(|q| asked.as_ref().map(|a| &a.call) != Some(&q.call)) {
+            emit(&mut out, &crate::cowpoke_ask::question_event(q, now()))?;
+        }
+        asked = q;
         if s != state || a != ask {
             state = s;
             ask = a;
@@ -563,6 +618,47 @@ mod tests {
         assert_eq!((sync_agent[1]["kind"].as_str(), sync_agent[1]["state"].as_str()), (Some("agent"), Some("done")));
         let plain = events_from_line(&result_rec("toolu_p", "ok", json!({"stdout":"ok"})));
         assert_eq!(plain.len(), 1);
+    }
+
+    /// Claude writes a question's call and its answer together, once it's
+    /// answered. The phone gets the call as a tool, and the answer.
+    #[test]
+    fn an_answered_question_comes_through_with_its_answers() {
+        let call = line(json!({"type":"assistant","uuid":"a1","timestamp":"2026-12-16T05:54:59Z","message":{"content":[
+            {"type":"tool_use","id":"toolu_01MG","name":"AskUserQuestion","input":{"questions":[
+                {"question":"Which fruit do you like?","header":"Fruit","multiSelect":false,
+                 "options":[{"label":"Apple","description":"Crisp"},{"label":"Banana","description":"Soft"}]}]}}]}}));
+        let tool = &events_from_line(&call)[0];
+        assert_eq!(tool["summary"], "Which fruit do you like?");
+        assert_eq!(tool["detail"], json!([["question", "Which fruit do you like?\nApple / Banana"]]));
+        let res = result_rec("toolu_01MG", "Your questions have been answered: \"Which fruit do you like?\"=\"Banana\".",
+            json!({"questions":[{"question":"Which fruit do you like?","header":"Fruit","options":[],"multiSelect":false}],
+                   "answers":{"Which fruit do you like?":"Banana"},"annotations":{}}));
+        let e = events_from_line(&res);
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0]["type"], "result");
+        assert_eq!(e[1], json!({"type":"answer","id":"answer:toolu_01MG","t":1797368400,"call":"toolu_01MG",
+            "answers":[{"question":"Which fruit do you like?","header":"Fruit","answer":"Banana"}]}));
+        // Turned down in the window: a failed result and no answer.
+        let declined = events_from_line(&result_rec("toolu_01MG", "The user doesn't want to proceed", json!("User rejected tool use")));
+        assert_eq!(declined.len(), 1);
+    }
+
+    #[test]
+    fn a_question_is_open_only_until_its_result_is_in() {
+        crate::testing::with_temp_ranch(|_| {
+            crate::config::ensure_config_dirs();
+            let input = json!({"tool_name":"AskUserQuestion","tool_use_id":"toolu_01open",
+                "tool_input":{"questions":[{"question":"Q?","options":[{"label":"A"},{"label":"B"}]}]}});
+            std::fs::write(crate::cowpoke_ask::ask_file("%9"), input.to_string()).unwrap();
+            let mut answered = HashSet::new();
+            assert_eq!(open_question("needs", Some("%9"), &answered).map(|p| p.call), Some("toolu_01open".into()));
+            assert!(open_question("working", Some("%9"), &answered).is_some());
+            assert!(open_question("waiting", Some("%9"), &answered).is_none());
+            assert!(open_question("needs", Some("%8"), &answered).is_none());
+            note_results(&[json!({"type":"result","call":"toolu_01open"})], &mut answered);
+            assert!(open_question("needs", Some("%9"), &answered).is_none());
+        });
     }
 
     #[test]

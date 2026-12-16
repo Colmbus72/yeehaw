@@ -205,7 +205,11 @@ pub fn ensure_config_dirs() {
     //
     // `yeehaw hooks install` was the only installer, and it is a command a user
     // has no reason to run until they notice the thing it fixes.
-    if !crate::hooks::hook_script_exists() {
+    //
+    // An older script is replaced too: running sessions call it by path, so a
+    // new yeehaw's hook (the phone's multiple-choice questions) reaches them
+    // without a restart.
+    if !crate::hooks::hook_script_current() {
         let _ = crate::hooks::install_hook_script();
     }
 }

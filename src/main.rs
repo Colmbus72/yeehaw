@@ -4,6 +4,7 @@ mod config;
 mod connect;
 mod cowpoke;
 mod cowpoke_tail;
+mod cowpoke_ask;
 mod window_app;
 mod invite;
 mod invite_poster;
@@ -164,6 +165,22 @@ fn handle_cowpoke_subcommand(args: &[String]) {
             },
             _ => fail(anyhow::anyhow!("usage: yeehaw cowpoke answer allow|deny")),
         },
+        // Picks answers to the cowpoke's open multiple-choice question.
+        // Typed ("other") answers come on stdin, one line per `o`.
+        Some("choose") => match (args.get(3), args.get(4)) {
+            (Some(call), Some(spec)) => {
+                use std::io::{IsTerminal, Read};
+                let mut others = String::new();
+                if spec.contains('o') && !std::io::stdin().is_terminal() {
+                    let _ = std::io::stdin().take(64 * 1024).read_to_string(&mut others);
+                }
+                match cowpoke_ask::choose(call, spec, &others) {
+                    Ok(()) => println!("\x1b[32m✓\x1b[0m answered"),
+                    Err(e) => fail(e),
+                }
+            }
+            _ => fail(anyhow::anyhow!("usage: yeehaw cowpoke choose <call> <picks>  (e.g. 2/1,3,o; typed answers on stdin, one line per o)")),
+        },
         Some("agent") => match args.get(3) {
             Some(id) => {
                 if let Err(e) = cowpoke_tail::print_agent(id) {
@@ -207,7 +224,7 @@ fn handle_cowpoke_subcommand(args: &[String]) {
             None => println!("no cowpoke"),
         },
         _ => {
-            eprintln!("Usage: yeehaw cowpoke <hire NAME|start|status|say [--from WHO] [TEXT]|tail --json [--lines N] [--follow]|answer allow|deny|agent ID|upload NAME BYTES|compact|deliver>");
+            eprintln!("Usage: yeehaw cowpoke <hire NAME|start|status|say [--from WHO] [TEXT]|tail --json [--lines N] [--follow]|answer allow|deny|choose CALL PICKS|agent ID|upload NAME BYTES|compact|deliver>");
             eprintln!("  say reads TEXT from stdin when none is given. WHO defaults to alex.");
             std::process::exit(1);
         }
