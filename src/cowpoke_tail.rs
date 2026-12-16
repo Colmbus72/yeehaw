@@ -195,7 +195,7 @@ fn short_tool(name: &str) -> String {
 /// One short line about what a tool call was for, from the fields tools
 /// commonly carry. Never the whole input: a Write's content stays out.
 fn tool_summary(input: &Value) -> String {
-    let pick = ["description", "command", "file_path", "pattern", "url", "query", "path", "prompt"]
+    let pick = ["description", "summary", "command", "file_path", "pattern", "url", "query", "path", "prompt"]
         .iter()
         .find_map(|k| input[*k].as_str())
         .unwrap_or("");
@@ -210,9 +210,9 @@ fn tool_summary(input: &Value) -> String {
 /// The inputs worth showing when a tool call is opened on the phone, in a
 /// fixed order. A file's content and an edit's text stay out, as in the summary.
 fn tool_detail(input: &Value) -> Value {
-    const KEYS: [&str; 13] = [
-        "description", "command", "file_path", "path", "pattern", "glob", "url", "query",
-        "subagent_type", "skill", "args", "prompt", "notebook_path",
+    const KEYS: [&str; 16] = [
+        "description", "summary", "to", "command", "file_path", "path", "pattern", "glob", "url", "query",
+        "subagent_type", "skill", "args", "prompt", "message", "notebook_path",
     ];
     let pairs: Vec<Value> = KEYS
         .iter()
@@ -233,6 +233,10 @@ fn task_started(r: &Value) -> Option<Value> {
     }
     if let (Some(id), true) = (r["taskId"].as_str(), r["timeoutMs"].is_number()) {
         return Some(json!({"task":id,"kind":"monitor","state":"running"}));
+    }
+    // A helper sent more work wakes up again under its old id.
+    if let Some(id) = r["resumedAgentId"].as_str() {
+        return Some(json!({"task":id,"kind":"agent","state":"running"}));
     }
     if let Some(id) = r["agentId"].as_str() {
         let state = if r["isAsync"] == true { "running" } else { "done" };
@@ -606,6 +610,23 @@ mod tests {
         assert_eq!(kinds, ["tool", "result", "reply"]);
         assert!(agent_events(&main, "../x").is_err());
         assert!(agent_events(&main, "nope").is_err());
+    }
+
+    /// Sending a finished helper more work starts it again: the phone should
+    /// see it running, labelled by what it was sent.
+    #[test]
+    fn a_resumed_helper_runs_again() {
+        let call = json!({"type":"assistant","uuid":"a1","timestamp":"2026-12-15T10:00:00Z","message":{"content":[
+            {"type":"tool_use","id":"tu1","name":"SendMessage","input":{"to":"ab06","summary":"Redo the barn view","message":"Please…"}}]}});
+        let res = json!({"type":"user","uuid":"u1","timestamp":"2026-12-15T10:00:01Z",
+            "toolUseResult":{"success":true,"resumedAgentId":"ab06"},
+            "message":{"content":[{"type":"tool_result","tool_use_id":"tu1","content":"Resuming agent ab06"}]}});
+        let evs: Vec<Value> = [call, res].iter().flat_map(|r| events_from_line(&line(r.clone()))).collect();
+        let tool = evs.iter().find(|e| e["type"] == "tool").unwrap();
+        assert_eq!(tool["summary"], "Redo the barn view");
+        let task = evs.iter().find(|e| e["type"] == "task").unwrap();
+        assert_eq!((task["task"].as_str(), task["kind"].as_str(), task["state"].as_str(), task["call"].as_str()),
+                   (Some("ab06"), Some("agent"), Some("running"), Some("tu1")));
     }
 
     #[test]
