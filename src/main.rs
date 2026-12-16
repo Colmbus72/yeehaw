@@ -122,6 +122,12 @@ fn handle_cowpoke_subcommand(args: &[String]) {
             let mut words: Vec<String> = Vec::new();
             let mut rest = args[3..].iter();
             while let Some(a) = rest.next() {
+                if words.is_empty() && (a == "--help" || a == "-h") {
+                    println!("yeehaw cowpoke say [--from WHO] [TEXT]\n\n\
+                              Queues TEXT for this barn's cowpoke. TEXT is read from stdin when none is given.\n\
+                              WHO defaults to {}. To reach another barn's cowpoke, run this on that barn.", cowpoke::OWNER);
+                    return;
+                }
                 if a == "--from" {
                     from = rest.next().cloned().unwrap_or_default();
                 } else if let Some(v) = a.strip_prefix("--from=") {
@@ -208,7 +214,7 @@ fn handle_cowpoke_subcommand(args: &[String]) {
         },
         _ => {
             eprintln!("Usage: yeehaw cowpoke <hire NAME|start|status|say [--from WHO] [TEXT]|tail --json [--lines N] [--follow]|answer allow|deny|agent ID|upload NAME BYTES|compact|deliver>");
-            eprintln!("  say reads TEXT from stdin when none is given. WHO defaults to cam.");
+            eprintln!("  say reads TEXT from stdin when none is given. WHO defaults to {}.", cowpoke::OWNER);
             std::process::exit(1);
         }
     }

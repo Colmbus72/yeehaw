@@ -437,7 +437,12 @@ fn usage() -> ! {
          \x20              (default: Tailscale if it's running, else this network's address)\n\
          --ssh-port N   the ssh port the phone should use (default 22)\n\
          --join-port N  listen for the phone on this port (default: any free port)\n\
-         --minutes N    how long the invite stays open (default {DEFAULT_MINUTES})"
+         --minutes N    how long the invite stays open (default {DEFAULT_MINUTES})\n\n\
+         Agents: run `yeehaw invite --show` in the background. It checks Remote Login,\n\
+         opens the code on this screen and prints \"joined\" when the phone is in.\n\
+         Use --host and --ssh-port only when the phone reaches this machine some other\n\
+         way (a hostname, a mapped port). Tell the user to scan the code with the\n\
+         iPhone's camera. Don't paste the code or its link into a chat."
     );
     std::process::exit(0)
 }
