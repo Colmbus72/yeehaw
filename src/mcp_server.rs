@@ -513,7 +513,7 @@ fn project_json(project: &types::Project) -> serde_json::Value {
 fn project_list_entry(project: &types::Project) -> serde_json::Value {
     serde_json::json!({
         "name": project.name,
-        "summary": first_sentence(&project.summary, 200),
+        "summary": project.summary.as_deref().map(|s| first_sentence(s, 200)),
         "livestock": project.livestock.iter()
             .map(|l| format!("{}@{}", l.name, config::barn_label(l)))
             .collect::<Vec<_>>(),
