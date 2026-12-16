@@ -1,8 +1,8 @@
-//! `yeehaw window`: install and open the Ranch window, the small macOS app that
-//! draws the ranch from `yeehaw ranch watch`.
+//! `yeehaw window`: install and open Cowpoke for desktop (it was the Ranch
+//! window), the app that draws the ranch and talks to the cowpokes.
 //!
 //! The app is built, signed and notarized by the release trail and attached to
-//! the same GitHub release as the CLI, as `Ranch-macos.zip` (universal: Apple
+//! the same GitHub release as the CLI, as `Cowpoke-macos.zip` (universal: Apple
 //! silicon and Intel). `install` fetches the one from *this* CLI's release so
 //! the two always match, checks it against the release's `SHA256SUMS`, and puts
 //! it in `~/Applications`.
@@ -13,8 +13,8 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 
 const REPO: &str = "Colmbus72/yeehaw";
-const ASSET: &str = "Ranch-macos.zip";
-const APP: &str = "Ranch.app";
+const ASSET: &str = "Cowpoke-macos.zip";
+const APP: &str = "Cowpoke.app";
 
 /// Where `install` puts the app.
 pub fn install_dir() -> PathBuf {
@@ -79,20 +79,20 @@ impl Drop for Scratch {
     }
 }
 
-/// Download, verify and install the Ranch window that matches this CLI.
+/// Download, verify and install the Cowpoke app that matches this CLI.
 pub fn install(version: &str) -> Result<PathBuf> {
     if !cfg!(target_os = "macos") {
-        bail!("the Ranch window is a macOS app");
+        bail!("Cowpoke for desktop is a macOS app for now");
     }
     let tmp = Scratch::new().context("couldn't make a temp folder")?;
     let zip = tmp.path().join(ASSET);
     let sums = tmp.path().join("SHA256SUMS");
-    println!(":: downloading Ranch {version}");
+    println!(":: downloading Cowpoke {version}");
     download(&release_url(version, ASSET), &zip).with_context(|| {
-        format!("release v{version} has no Ranch window; it ships with yeehaw v0.1.22 and later. Update yeehaw first")
+        format!("release v{version} has no Cowpoke app; it ships with yeehaw v0.1.31 and later. Update yeehaw first")
     })?;
     download(&release_url(version, "SHA256SUMS"), &sums)?;
-    let want = listed_sha(&std::fs::read_to_string(&sums)?, ASSET).context("SHA256SUMS doesn't list the Ranch window")?;
+    let want = listed_sha(&std::fs::read_to_string(&sums)?, ASSET).context("SHA256SUMS doesn't list the Cowpoke app")?;
     let got = sha256(&zip)?;
     if got != want {
         bail!("the download doesn't match the release's checksum (got {got}, expected {want})");
@@ -109,13 +109,13 @@ pub fn install(version: &str) -> Result<PathBuf> {
     // A signal, not AppleScript: `tell application … to quit` from a terminal
     // needs the Automation permission, and the first time it waits on a
     // macOS consent dialog (up to two minutes with nobody at the screen).
-    let _ = Command::new("pkill").args(["-TERM", "-f", "Ranch.app/Contents/MacOS/ranch-window"]).output();
+    let _ = Command::new("pkill").args(["-TERM", "-f", "Cowpoke.app/Contents/MacOS/cowpoke-desktop"]).output();
     // The process takes a moment to go. Opening the new copy while the old one
     // is still on its way out just reactivates the old one, which then exits,
     // and nothing is left running.
     for _ in 0..50 {
         let running = Command::new("pgrep")
-            .args(["-f", "Ranch.app/Contents/MacOS/ranch-window"])
+            .args(["-f", "Cowpoke.app/Contents/MacOS/cowpoke-desktop"])
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false);
@@ -129,10 +129,10 @@ pub fn install(version: &str) -> Result<PathBuf> {
     std::fs::create_dir_all(&dir)?;
     let dest = dir.join(APP);
     // Move the old copy aside first, so a failed move leaves something behind.
-    let old = dir.join(".Ranch.app.old");
+    let old = dir.join(".Cowpoke.app.old");
     let _ = std::fs::remove_dir_all(&old);
     if dest.exists() {
-        std::fs::rename(&dest, &old).context("couldn't move the old Ranch.app aside")?;
+        std::fs::rename(&dest, &old).context("couldn't move the old Cowpoke.app aside")?;
     }
     if let Err(e) = run(Command::new("ditto").arg(&new_app).arg(&dest), "copy into ~/Applications") {
         if old.exists() {
@@ -141,7 +141,18 @@ pub fn install(version: &str) -> Result<PathBuf> {
         return Err(e);
     }
     let _ = std::fs::remove_dir_all(&old);
+    retire_ranch_window(&dir);
     Ok(dest)
+}
+
+/// Cowpoke replaced the Ranch window: quit the old app and remove the copy
+/// `install` put in ~/Applications, so there aren't two.
+fn retire_ranch_window(dir: &Path) {
+    let _ = Command::new("pkill").args(["-TERM", "-f", "Ranch.app/Contents/MacOS/ranch-window"]).output();
+    let ranch = dir.join("Ranch.app");
+    if ranch.join("Contents/MacOS/ranch-window").exists() {
+        let _ = std::fs::remove_dir_all(&ranch);
+    }
 }
 
 pub fn open(app: &Path) -> Result<()> {
@@ -170,7 +181,7 @@ pub fn handle_subcommand(args: &[String]) {
                     fail(e)
                 }
             }
-            None => fail(anyhow::anyhow!("the Ranch window isn't installed. Run: yeehaw window install")),
+            None => fail(anyhow::anyhow!("Cowpoke isn't installed. Run: yeehaw window install")),
         },
         Some("path") => match installed() {
             Some(app) => println!("{}", app.display()),
@@ -178,7 +189,7 @@ pub fn handle_subcommand(args: &[String]) {
         },
         _ => {
             eprintln!("Usage: yeehaw window [open|install|update|path]");
-            eprintln!("  install   download the Ranch window for this version into ~/Applications and open it");
+            eprintln!("  install   download Cowpoke for this version into ~/Applications and open it");
             std::process::exit(1);
         }
     }
@@ -192,18 +203,18 @@ mod tests {
     fn the_checksum_is_read_for_the_right_file_only() {
         let a = "a".repeat(64);
         let b = "B".repeat(64);
-        let sums = format!("{a}  yeehaw-aarch64-apple-darwin.tar.xz\n{b}  Ranch-macos.zip\n");
-        assert_eq!(listed_sha(&sums, "Ranch-macos.zip"), Some("b".repeat(64)));
-        assert_eq!(listed_sha(&format!("{b} *Ranch-macos.zip"), "Ranch-macos.zip"), Some("b".repeat(64)), "binary-mode marker");
-        assert_eq!(listed_sha(&sums, "Ranch-macos.zip.sig"), None);
-        assert_eq!(listed_sha("short  Ranch-macos.zip", "Ranch-macos.zip"), None);
+        let sums = format!("{a}  yeehaw-aarch64-apple-darwin.tar.xz\n{b}  Cowpoke-macos.zip\n");
+        assert_eq!(listed_sha(&sums, "Cowpoke-macos.zip"), Some("b".repeat(64)));
+        assert_eq!(listed_sha(&format!("{b} *Cowpoke-macos.zip"), "Cowpoke-macos.zip"), Some("b".repeat(64)), "binary-mode marker");
+        assert_eq!(listed_sha(&sums, "Cowpoke-macos.zip.sig"), None);
+        assert_eq!(listed_sha("short  Cowpoke-macos.zip", "Cowpoke-macos.zip"), None);
     }
 
     #[test]
     fn downloads_come_from_this_versions_release() {
         assert_eq!(
             release_url("0.1.23", ASSET),
-            "https://github.com/Colmbus72/yeehaw/releases/download/v0.1.23/Ranch-macos.zip"
+            "https://github.com/Colmbus72/yeehaw/releases/download/v0.1.23/Cowpoke-macos.zip"
         );
     }
 }

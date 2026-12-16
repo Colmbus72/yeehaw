@@ -3,7 +3,7 @@
 # Usage: curl -LsSf https://yeehaw.cool/install.sh | sh
 #        curl -LsSf https://yeehaw.cool/install.sh | sh -s -- --window
 #
-# --window also installs the Ranch window (macOS), the small app that draws
+# --window also installs Cowpoke for desktop (macOS), the app that draws
 # your ranch, into ~/Applications. YEEHAW_WINDOW=1 does the same.
 
 set -e
@@ -138,14 +138,14 @@ esac
 
 if [ "$kernel" = "Darwin" ]; then
   if [ "$WITH_WINDOW" = "1" ]; then
-    info "installing the Ranch window"
-    "$dest" window install || err "the Ranch window didn't install; try again later with: yeehaw window install"
+    info "installing Cowpoke for desktop"
+    "$dest" window install || err "Cowpoke didn't install; try again later with: yeehaw window install"
   else
     printf "\n"
-    printf "Want the Ranch window too? Run \033[1m%s window install\033[0m\n" "$BIN"
+    printf "Want Cowpoke for desktop too? Run \033[1m%s window install\033[0m\n" "$BIN"
   fi
 elif [ "$WITH_WINDOW" = "1" ]; then
-  printf "\033[33mNote:\033[0m the Ranch window is macOS-only; skipped.\n"
+  printf "\033[33mNote:\033[0m Cowpoke for desktop is macOS-only for now; skipped.\n"
 fi
 
 printf "\n"
