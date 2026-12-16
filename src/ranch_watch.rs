@@ -155,6 +155,7 @@ fn build_snapshot(
             .collect(),
     );
     home["cowpoke"] = json!(ranch.cowpoke);
+    home["worms"] = config::load_worms().iter().map(worm_json).collect();
     let mut barns = vec![home];
 
     for r in remote {
@@ -202,7 +203,15 @@ fn barn_json(name: &str, record: Option<&Barn>, local: bool, stale: bool, sessio
         .unwrap_or_default();
     let livestock: Vec<Value> = config::get_livestock_for_barn(name)
         .iter()
-        .map(|(p, l)| json!({ "project": p.name, "name": l.name, "color": p.color }))
+        .map(|(p, l)| {
+            let mut v = json!({ "project": p.name, "name": l.name, "color": p.color });
+            // Trails run from the machine they're kept on, so only this
+            // machine knows how its own livestock's last walk went.
+            if local {
+                v["trails"] = l.trails.iter().map(|t| trail_json(&l.name, t)).collect();
+            }
+            v
+        })
         .collect();
     json!({
         "name": name,
@@ -214,6 +223,70 @@ fn barn_json(name: &str, record: Option<&Barn>, local: bool, stale: bool, sessio
         "livestock": livestock,
         "sessions": sessions,
     })
+}
+
+/// A trail a livestock walks, with how its latest run went: running (and on
+/// which step), success, failed or cancelled. A run whose runner is gone is
+/// "stopped", not running.
+fn trail_json(livestock: &str, trail: &str) -> Value {
+    let run = latest_trail_run(livestock, trail).map(|r| {
+        let status = if r.status == "running" && !crate::jobs::run_is_live(&r) { "stopped" } else { r.status.as_str() };
+        let step = r.steps.iter().position(|s| s.status == "running");
+        json!({
+            "status": status,
+            "started": epoch(&r.started_at),
+            "finished": r.finished_at.as_deref().and_then(epoch),
+            "steps": r.steps.len(),
+            "done": r.steps.iter().filter(|s| s.status == "success").count(),
+            "step": step.map(|i| r.steps[i].name.as_str()),
+        })
+    });
+    json!({ "name": trail, "run": run })
+}
+
+/// Only the newest run is read. Run folders are named
+/// `<livestock>--<trail>--<started>`, so the newest sorts last.
+fn latest_trail_run(livestock: &str, trail: &str) -> Option<crate::trails::TrailRun> {
+    let prefix = format!("{livestock}--{trail}--");
+    let newest = std::fs::read_dir(config::trail_runs_dir())
+        .ok()?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(&prefix))
+        .max()?;
+    let text = std::fs::read_to_string(config::trail_runs_dir().join(newest).join("run.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// A scheduled job on this machine and how its newest run went.
+fn worm_json(w: &crate::types::Worm) -> Value {
+    let newest = std::fs::read_dir(config::worm_runs_for(&w.name))
+        .ok()
+        .and_then(|d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".yaml"))
+                .max()
+        })
+        .and_then(|n| std::fs::read_to_string(config::worm_runs_for(&w.name).join(n)).ok())
+        .and_then(|t| serde_yaml::from_str::<crate::types::WormRun>(&t).ok());
+    json!({
+        "name": w.name,
+        "schedule": w.schedule,
+        "enabled": w.enabled,
+        "project": w.project,
+        "command": w.command,
+        "last": newest.map(|r| json!({
+            "status": r.status.as_deref().unwrap_or(if r.finished_at.is_some() { "done" } else { "running" }),
+            "started": epoch(&r.started_at),
+            "finished": r.finished_at.as_deref().and_then(epoch),
+            "exit": r.exit_code,
+        })),
+    })
+}
+
+fn epoch(s: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(s).ok().map(|t| t.timestamp())
 }
 
 fn session_json(w: &TmuxWindow, sig: Option<&SessionSignal>, skew: i64, colors: &HashMap<&str, &str>) -> Value {
@@ -447,6 +520,39 @@ mod tests {
             assert_eq!(snap["barns"][0]["local"], true);
             assert_eq!(snap["barns"][0]["cowpoke"], "Dusty");
             assert_eq!(snap["v"], PROTOCOL_VERSION);
+        });
+    }
+
+    /// The barn view draws each trail's last walk and each worm's last run,
+    /// so both come through for this machine, newest run only.
+    #[test]
+    fn this_barn_reports_trail_walks_and_worms() {
+        crate::testing::with_temp_ranch(|_| {
+            let mut p = project("Trellis", "#1a6e3a");
+            p.livestock = vec![serde_yaml::from_str("name: web\npath: /tmp/web\nbarn: smashed-air\ntrails: [deploy]\n").unwrap()];
+            config::save_project(&mut p).unwrap();
+            for (at, status) in [("2026-12-01T10-00-00", "success"), ("2026-12-02T10-00-00", "failed")] {
+                let dir = config::trail_runs_dir().join(format!("web--deploy--{at}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                let run = json!({"livestock":"web","trail":"deploy","started_at":"2026-12-02T10:00:00+00:00","finished_at":null,
+                    "status":status,"steps":[{"name":"build","status":"success","exit_code":0,"started_at":null,"duration_ms":null},
+                    {"name":"ship","status":"failed","exit_code":1,"started_at":null,"duration_ms":null}]});
+                std::fs::write(dir.join("run.json"), run.to_string()).unwrap();
+            }
+            let mut worm: crate::types::Worm = serde_yaml::from_str("name: nightly\ncommand: echo hi\nschedule: 0 4 * * *\ntype: shell\nenabled: true\nproject: null\nworking_dir: null\n").unwrap();
+            config::save_worm(&mut worm).unwrap();
+
+            let snap = build_snapshot(&ranch(), &[], |_| None, &[], 2_000);
+            let home = &snap["barns"][0];
+            let trail = &home["livestock"][0]["trails"][0];
+            assert_eq!(trail["name"], "deploy");
+            assert_eq!(trail["run"]["status"], "failed");
+            assert_eq!(trail["run"]["steps"], 2);
+            assert_eq!(trail["run"]["done"], 1);
+            assert_eq!(trail["run"]["started"], 1_796_205_600);
+            assert_eq!(home["worms"][0]["name"], "nightly");
+            assert_eq!(home["worms"][0]["schedule"], "0 4 * * *");
+            assert_eq!(home["worms"][0]["last"], Value::Null);
         });
     }
 
