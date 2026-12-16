@@ -144,10 +144,12 @@ pub fn check(original: &str) -> Result<Allowed, String> {
         ["cowpoke", "upload", name, size] => {
             stdin.is_none()
                 && crate::cowpoke::valid_upload_name(name)
-                && size.len() <= 8
+                && size.len() <= 9
                 && size.chars().all(|c| c.is_ascii_digit())
-                && size.parse::<usize>().is_ok_and(|n| n <= crate::cowpoke::UPLOAD_MAX)
+                && size.parse::<usize>().is_ok_and(|n| n <= crate::cowpoke::upload_max(name))
         }
+        // What a session's window shows, read-only, for the barn view.
+        ["ranch", "peek", pane] => stdin.is_none() && crate::ranch_watch::valid_pane(pane),
         _ => false,
     };
     if !ok {
@@ -275,6 +277,17 @@ mod tests {
     #[test]
     fn lets_a_helpers_steps_through() {
         assert_eq!(check(&app("cowpoke agent ae821899942a7b058", None)).unwrap().args, args(&["cowpoke", "agent", "ae821899942a7b058"]));
+    }
+
+    #[test]
+    fn lets_a_video_upload_and_a_peek_through() {
+        assert!(check(&app("cowpoke upload 2026-12-15-220800-1.mov 150000000", None)).is_ok());
+        assert!(check(&app("cowpoke upload 2026-12-15-220800-1.mov 250000000", None)).is_err());
+        assert!(check(&app("cowpoke upload 2026-12-15-220800-1.jpg 30000000", None)).is_err());
+        assert_eq!(check(&app("ranch peek %12", None)).unwrap().args, args(&["ranch", "peek", "%12"]));
+        for bad in ["ranch peek 12", "ranch peek %1;ls", "ranch peek %", "ranch peek %1234567"] {
+            assert!(check(&app(bad, None)).is_err(), "{bad}");
+        }
     }
 
     #[test]

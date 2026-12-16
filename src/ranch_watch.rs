@@ -53,17 +53,55 @@ pub fn handle_subcommand(args: &[String]) {
             let ranch = Ranch::load();
             println!("{}", ranch.snapshot(&mut streams, now_secs()));
         }
+        Some("peek") => match args.get(3).map(|p| peek(p)) {
+            Some(Ok(text)) => print!("{text}"),
+            Some(Err(e)) => {
+                eprintln!("\x1b[31mError:\x1b[0m {}", e);
+                std::process::exit(1);
+            }
+            None => {
+                eprintln!("Usage: yeehaw ranch peek <pane>");
+                std::process::exit(1);
+            }
+        },
         _ => {
-            eprintln!("Usage: yeehaw ranch <watch|snapshot>");
+            eprintln!("Usage: yeehaw ranch <watch|snapshot|peek>");
             eprintln!();
             eprintln!("  watch     Stream the ranch as JSON lines until stdout closes");
             eprintln!("  snapshot  Print this machine's part of the ranch once and exit");
+            eprintln!("  peek      Print what one session's window shows, with some history");
             std::process::exit(1);
         }
     }
 }
 
 /// Everything read from config, held between ticks.
+/// A tmux pane id: `%` and a few digits.
+pub fn valid_pane(pane: &str) -> bool {
+    pane.strip_prefix('%').is_some_and(|d| (1..=6).contains(&d.len()) && d.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// What a session window on this machine shows, plus up to 200 lines above
+/// it, as plain text. Only Yeehaw's own session windows, never the dashboard
+/// or anything else in tmux.
+fn peek(pane: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(valid_pane(pane), "not a pane id: {pane}");
+    let known = tmux::list_yeehaw_windows().iter().any(|w| w.pane_id == pane && w.index != 0);
+    anyhow::ensure!(known, "no session window {pane} on this barn");
+    let out = std::process::Command::new("tmux")
+        .args(["capture-pane", "-p", "-J", "-S", "-200", "-t", pane])
+        .output()?;
+    anyhow::ensure!(out.status.success(), "couldn't read {pane}");
+    Ok(trim_screen(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Trailing spaces off each line and blank lines off the end.
+fn trim_screen(s: &str) -> String {
+    let lines: Vec<&str> = s.lines().map(str::trim_end).collect();
+    let end = lines.iter().rposition(|l| !l.is_empty()).map_or(0, |i| i + 1);
+    lines[..end].join("\n") + "\n"
+}
+
 struct Ranch {
     barns: Vec<Barn>,
     projects: Vec<Project>,
@@ -554,6 +592,13 @@ mod tests {
             assert_eq!(home["worms"][0]["schedule"], "0 4 * * *");
             assert_eq!(home["worms"][0]["last"], Value::Null);
         });
+    }
+
+    #[test]
+    fn a_peek_is_trimmed_and_pane_ids_are_checked() {
+        assert_eq!(trim_screen("a  \nb\n\n   \n"), "a\nb\n");
+        assert!(valid_pane("%3") && valid_pane("%123456"));
+        assert!(!valid_pane("3") && !valid_pane("%") && !valid_pane("%1x") && !valid_pane("%1234567"));
     }
 
     /// A shell is never asked for a hook signal: only claude writes them, and

@@ -324,15 +324,29 @@ fn queue(body: &str, raw: bool) -> Result<PathBuf> {
 /// The largest photo `cowpoke upload` takes. The app sends JPEGs of a few
 /// hundred KB.
 pub const UPLOAD_MAX: usize = 20 * 1024 * 1024;
+/// A screen recording or clip from the phone, already shrunk there.
+pub const VIDEO_MAX: usize = 200 * 1024 * 1024;
+
+const PHOTO_EXTS: [&str; 4] = [".jpg", ".jpeg", ".png", ".heic"];
+const VIDEO_EXTS: [&str; 3] = [".mp4", ".mov", ".m4v"];
+
+pub fn is_video_name(name: &str) -> bool {
+    VIDEO_EXTS.iter().any(|e| name.ends_with(e))
+}
+
+/// The most bytes an upload of this name may be.
+pub fn upload_max(name: &str) -> usize {
+    if is_video_name(name) { VIDEO_MAX } else { UPLOAD_MAX }
+}
 
 pub fn uploads_dir() -> PathBuf {
     dir().join("uploads")
 }
 
-/// A plain image file name: no folders, no leading dot, nothing a shell or a
-/// path would read specially.
+/// A plain photo or video file name: no folders, no leading dot, nothing a
+/// shell or a path would read specially.
 pub fn valid_upload_name(name: &str) -> bool {
-    let ext_ok = [".jpg", ".jpeg", ".png", ".heic"].iter().any(|e| name.ends_with(e));
+    let ext_ok = PHOTO_EXTS.iter().chain(VIDEO_EXTS.iter()).any(|e| name.ends_with(e));
     (2..=80).contains(&name.len())
         && ext_ok
         && !name.starts_with('.')
@@ -342,14 +356,23 @@ pub fn valid_upload_name(name: &str) -> bool {
 /// Reads exactly `size` bytes into `dir/name` and returns its path. A short
 /// read leaves no file behind.
 pub fn save_upload(dir: &Path, name: &str, size: usize, input: &mut impl std::io::Read) -> Result<PathBuf> {
-    anyhow::ensure!(valid_upload_name(name), "not a photo name: {name}");
-    anyhow::ensure!(size <= UPLOAD_MAX, "photo too big: {size} bytes");
-    let mut bytes = vec![0u8; size];
-    input.read_exact(&mut bytes).context("the photo arrived short")?;
+    anyhow::ensure!(valid_upload_name(name), "not a photo or video name: {name}");
+    anyhow::ensure!(size <= upload_max(name), "too big: {size} bytes");
     std::fs::create_dir_all(dir)?;
     let path = dir.join(name);
     let tmp = dir.join(format!(".{name}.part"));
-    std::fs::write(&tmp, &bytes)?;
+    // Streamed to disk: a video is too big to hold in memory first.
+    let copied = (|| -> std::io::Result<u64> {
+        let mut file = std::fs::File::create(&tmp)?;
+        std::io::copy(&mut std::io::Read::take(&mut *input, size as u64), &mut file)
+    })();
+    match copied {
+        Ok(n) if n == size as u64 => {}
+        Ok(_) | Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            anyhow::bail!("the upload arrived short");
+        }
+    }
     std::fs::rename(&tmp, &path)?;
     Ok(path)
 }
