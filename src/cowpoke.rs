@@ -203,7 +203,7 @@ You're the long-running agent for the machine `{barn}`, part of your owner's Yee
 }
 
 /// The bullet that sends long work to Yeehaw sessions (see `sessions.rs`).
-const STAY_AVAILABLE: &str = "- Stay available. For anything that will take more than a few minutes (a build, a feature, a long investigation), open a Yeehaw session with start_session, tell your owner what you started, and carry on; you'll get a message when it finishes or needs something. Check on it with read_session and steer it with send_to_session. Keep subagents for quick lookups. Don't type into or stop sessions your owner opened unless they ask.\n";
+const STAY_AVAILABLE: &str = "- Stay available to your owner. When a piece of work is something they'll likely want to see, come back to or carry on themselves (a new feature, a sizeable change, an ongoing investigation), open a Yeehaw session for it with start_session, tell them what you started, and carry on; you'll get a message when it finishes or needs something. Check on it with read_session and steer it with send_to_session. Use subagents for self-contained work where you only need the result. Either way, don't sit in long waits. Don't type into or stop sessions your owner opened unless they ask.\n";
 
 /// The brief cowpokes were hired with before the session tools: today's
 /// without [`STAY_AVAILABLE`]. Untouched, it is upgraded like the legacy one.
@@ -887,7 +887,7 @@ mod tests {
             std::fs::write(d.join("brief.md"), &before).unwrap();
             ensure_files(&d, "Dusty").unwrap();
             assert_eq!(std::fs::read_to_string(d.join("brief.md")).unwrap(), default_brief("Dusty", &barn));
-            assert!(default_brief("Dusty", &barn).contains("- Stay available."));
+            assert!(default_brief("Dusty", &barn).contains("- Stay available to your owner."));
 
             let edited = before + "- Also water the plants.\n";
             std::fs::write(d.join("brief.md"), &edited).unwrap();
