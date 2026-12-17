@@ -610,20 +610,38 @@ pub fn create_agent_window(
     window_name: &str,
     context: &str,
 ) -> Result<u32> {
+    create_agent_window_with_env(harness, model, working_dir, window_name, context, &[])
+}
+
+/// [`create_agent_window`] with extra environment for the agent and its hooks
+/// (tmux `new-window -e`), e.g. `YEEHAW_SESSION_MAIL` for a cowpoke's session.
+pub fn create_agent_window_with_env(
+    harness: Harness,
+    model: Option<&str>,
+    working_dir: &str,
+    window_name: &str,
+    context: &str,
+    env: &[(&str, &str)],
+) -> Result<u32> {
     let cmd = match harness {
         Harness::Claude => claude_session_command(model, context),
         Harness::Codex => crate::harness::codex_session_command(model, context)?,
     };
+    let env: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let mut args: Vec<&str> = vec![
+        "new-window", "-a", "-d",
+        "-P", "-F", "#{window_index}",
+        "-t", YEEHAW_SESSION,
+        "-n", window_name,
+        "-c", working_dir,
+    ];
+    for e in &env {
+        args.extend(["-e", e.as_str()]);
+    }
+    args.push(&cmd);
 
     let output = Command::new("tmux")
-        .args([
-            "new-window", "-a", "-d",
-            "-P", "-F", "#{window_index}",
-            "-t", YEEHAW_SESSION,
-            "-n", window_name,
-            "-c", working_dir,
-            &cmd,
-        ])
+        .args(&args)
         .output()
         .with_context(|| format!("Failed to create {} window", harness.name()))?;
 
@@ -822,6 +840,12 @@ pub const YEEHAW_MCP_TOOLS: &[&str] = &[
     "mcp__yeehaw__assign_ranchhand_resource_to_herd",
     "mcp__yeehaw__get_kubectl_contexts",
     "mcp__yeehaw__list_terraform_state_files",
+    // Sessions (the cowpoke's delegation tools; guarded in `sessions.rs`)
+    "mcp__yeehaw__list_sessions",
+    "mcp__yeehaw__start_session",
+    "mcp__yeehaw__read_session",
+    "mcp__yeehaw__send_to_session",
+    "mcp__yeehaw__stop_session",
 ];
 
 pub(crate) fn mcp_server_path() -> String {

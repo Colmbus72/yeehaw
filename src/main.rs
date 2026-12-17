@@ -24,6 +24,7 @@ mod ranch_watch;
 mod ranchhand_k8s;
 mod ranchhand_terraform;
 mod remote_grid;
+mod sessions;
 mod signals;
 mod ssh;
 mod store;
@@ -238,8 +239,37 @@ fn handle_cowpoke_subcommand(args: &[String]) {
     }
 }
 
+/// What `yeehaw --help` shows: only the commands a person types. The rest
+/// (`cowpoke`, `ranch`, `gate`, `mcp-server`, `trail`, `worm`, `sync`, …) are
+/// plumbing for the phone, the desktop app, Claude's hooks and schedules; they
+/// still work, they just aren't advertised here.
+const HELP: &str = "\
+Yeehaw: your ranch from the terminal.
+
+Usage:
+  yeehaw                  Open the dashboard
+  yeehaw invite           Connect your iPhone (Cowpoke) to this machine
+  yeehaw window           Open Cowpoke for desktop (install | update | path)
+  yeehaw connect <barn>   Open a barn's dashboard over SSH
+  yeehaw hooks install    Track Claude sessions you start outside Yeehaw
+  yeehaw --version        Print the version
+
+Inside the dashboard, press ? for keys.";
+
+fn help_text() -> String {
+    HELP.to_string()
+}
+
 fn handle_subcommands(args: &[String]) -> bool {
     match args.get(1).map(|s| s.as_str()) {
+        Some("--help") | Some("-h") | Some("help") => {
+            println!("{}", help_text());
+            true
+        }
+        Some("--version") | Some("-V") | Some("version") => {
+            println!("yeehaw {}", env!("CARGO_PKG_VERSION"));
+            true
+        }
         Some("mcp-server") => {
             if let Err(e) = run_mcp_server() {
                 eprintln!("MCP server error: {}", e);
@@ -276,6 +306,11 @@ fn handle_subcommands(args: &[String]) -> bool {
         }
         Some("cowpoke") => {
             handle_cowpoke_subcommand(args);
+            true
+        }
+        // Plumbing for the hooks of sessions a cowpoke opened; not in --help.
+        Some("session") => {
+            sessions::handle_subcommand(args);
             true
         }
         Some("ranch") => {
@@ -760,5 +795,21 @@ mod tests {
             Some("pi".to_string()),
             "a real remote barn is untouched by adoption"
         );
+    }
+}
+
+#[cfg(test)]
+mod help_tests {
+    use super::help_text;
+
+    #[test]
+    fn help_lists_only_what_a_person_types() {
+        let h = help_text();
+        for shown in ["yeehaw invite", "yeehaw window", "yeehaw connect", "yeehaw hooks install", "--version"] {
+            assert!(h.contains(shown), "help should show {shown}");
+        }
+        for hidden in ["cowpoke", "ranch", "gate", "mcp-server", "trail", "worm", "sync", "skills", "brand", "deliver"] {
+            assert!(!h.contains(&format!("yeehaw {hidden}")), "help should not advertise {hidden}");
+        }
     }
 }
