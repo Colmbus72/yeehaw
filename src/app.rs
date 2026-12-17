@@ -608,8 +608,10 @@ pub fn run(terminal: &mut DefaultTerminal) -> Result<()> {
     // window was closed. It resumes its last conversation.
     if let Some(c) = crate::cowpoke::hired() {
         app.global_dashboard.cowpoke_name = Some(c.name);
-        if let Some(Err(e)) = crate::cowpoke::ensure_running() {
-            app.error = Some(format!("Couldn't start the cowpoke: {}", e));
+        match crate::cowpoke::ensure_running() {
+            Some(Err(e)) => app.error = Some(format!("Couldn't start the cowpoke: {}", e)),
+            Some(Ok(_)) => {}
+            None => {}
         }
         app.refresh_windows();
     }
@@ -1212,7 +1214,7 @@ fn apply_dashboard_action(app: &mut App, action: DashboardAction) {
             }
             Err(e) => app.error = Some(format!("Couldn't open the invite: {}", e)),
         },
-        DashboardAction::HireCowpoke(name) => match crate::cowpoke::hire(&name) {
+        DashboardAction::HireCowpoke(name, harness) => match crate::cowpoke::hire(&name, harness) {
             Ok(idx) => {
                 app.global_dashboard.cowpoke_name = Some(name.trim().to_string());
                 app.refresh_windows();
@@ -2462,8 +2464,8 @@ pub enum DashboardAction {
     RequestDeleteWorm(usize),
     /// `@` with a cowpoke hired: start it if it's asleep, then switch to it.
     OpenCowpoke,
-    /// The hire form was submitted with this name.
-    HireCowpoke(String),
+    /// The hire form was submitted: the name, and the harness to run on.
+    HireCowpoke(String, Harness),
     /// `i` on the Barns panel: `yeehaw invite --show` in its own window.
     InvitePhone,
 }

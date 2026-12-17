@@ -11,7 +11,7 @@ use crate::components::panel::Panel;
 use crate::components::path_input::{self, PathInputState, PathInputAction};
 use crate::components::text_input::TextInput;
 use crate::config;
-use crate::harness::{self, HarnessKey};
+use crate::harness::{self, Harness, HarnessKey};
 use crate::remote_grid::RemoteFrame;
 use crate::signals;
 use crate::ssh;
@@ -42,6 +42,8 @@ enum InputMode {
     NewWormCommand,
     NewWormSchedule,
     HireCowpokeName,
+    /// Asked only when more than one harness is on offer.
+    HireCowpokeHarness,
 }
 
 pub struct GlobalDashboard {
@@ -75,6 +77,9 @@ pub struct GlobalDashboard {
     new_worm_name: String,
     new_worm_command: String,
 
+    // Hire form
+    new_cowpoke_name: String,
+
     /// `/` filter over the focused panel.
     filter: ListFilter,
 }
@@ -97,6 +102,7 @@ impl GlobalDashboard {
             new_barn_port: String::new(),
             new_worm_name: String::new(),
             new_worm_command: String::new(),
+            new_cowpoke_name: String::new(),
             filter: ListFilter::new(),
             cowpoke_name: None,
             harnesses: harness::default_keys(),
@@ -167,6 +173,7 @@ impl GlobalDashboard {
         self.new_barn_port.clear();
         self.new_worm_name.clear();
         self.new_worm_command.clear();
+        self.new_cowpoke_name.clear();
         self.input_mode = InputMode::Normal;
     }
 
@@ -484,8 +491,39 @@ impl GlobalDashboard {
             }
             InputMode::HireCowpokeName => {
                 if !value.is_empty() {
+                    // Asked only when there is a choice: with Codex not set up
+                    // (or not installed), hiring is one step, as it always was.
+                    match self.harnesses.as_slice() {
+                        [_, _, ..] => {
+                            self.new_cowpoke_name = value;
+                            self.input_mode = InputMode::HireCowpokeHarness;
+                            self.text_input = TextInput::new(Harness::Claude.name());
+                        }
+                        [only] => {
+                            let h = only.harness;
+                            self.reset_forms();
+                            return DashboardAction::HireCowpoke(value, h);
+                        }
+                        [] => {
+                            self.reset_forms();
+                            return DashboardAction::HireCowpoke(value, Harness::Claude);
+                        }
+                    }
+                }
+            }
+            InputMode::HireCowpokeHarness => {
+                // A harness on offer, by name or by its agent key.
+                let pick = Harness::parse(&value).or_else(|| {
+                    let mut chars = value.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(c), None) => harness::harness_for(&self.harnesses, c),
+                        _ => None,
+                    }
+                });
+                if let Some(h) = pick.filter(|h| harness::key_for(&self.harnesses, *h).is_some()) {
+                    let name = std::mem::take(&mut self.new_cowpoke_name);
                     self.reset_forms();
-                    return DashboardAction::HireCowpoke(value);
+                    return DashboardAction::HireCowpoke(name, h);
                 }
             }
             InputMode::Normal => {}
@@ -655,7 +693,8 @@ impl GlobalDashboard {
             InputMode::NewWormName => ("New Worm", "Name:", "Step 1/3"),
             InputMode::NewWormCommand => ("New Worm", "Command:", "Step 2/3"),
             InputMode::NewWormSchedule => ("New Worm", "Schedule (cron):", "Step 3/3"),
-            InputMode::HireCowpokeName => ("Hire a cowpoke", "Name:", "this barn's own Claude session"),
+            InputMode::HireCowpokeName => ("Hire a cowpoke", "Name:", "this barn's own agent session"),
+            InputMode::HireCowpokeHarness => ("Hire a cowpoke", "Run on (claude / codex):", "Step 2/2"),
             InputMode::Normal => return,
         };
 
@@ -730,6 +769,12 @@ impl GlobalDashboard {
                     Span::raw(&self.new_worm_name),
                     Span::styled("  Cmd: ", Style::default().fg(Color::DarkGray)),
                     Span::raw(&self.new_worm_command),
+                ]));
+            }
+            InputMode::HireCowpokeHarness => {
+                completed_lines.push(Line::from(vec![
+                    Span::styled("  Name: ", Style::default().fg(Color::DarkGray)),
+                    Span::raw(&self.new_cowpoke_name),
                 ]));
             }
             _ => {}
@@ -1364,6 +1409,45 @@ mod tests {
         let items = build_project_items(&projects, &[], &dash.harnesses);
         let keys: Vec<&str> = items[0].actions.iter().map(|a| a.key.as_str()).collect();
         assert_eq!(keys, ["c", "o"]);
+    }
+
+    /// Hiring asks which harness only when there is a choice; otherwise it
+    /// is the one step it always was.
+    #[test]
+    fn hiring_asks_for_a_harness_only_when_codex_is_on_offer() {
+        use crate::harness::{Harness, HarnessKey};
+        let type_in = |dash: &mut GlobalDashboard, text: &str| -> DashboardAction {
+            for c in text.chars() {
+                dash.handle_input(KeyCode::Char(c), &[], &[], &[], &[], &no_frames(), &no_stale());
+            }
+            dash.handle_input(KeyCode::Enter, &[], &[], &[], &[], &no_frames(), &no_stale())
+        };
+        let start_hire = |dash: &mut GlobalDashboard| {
+            dash.handle_input(KeyCode::Char('@'), &[], &[], &[], &[], &no_frames(), &no_stale());
+        };
+
+        let mut dash = GlobalDashboard::new();
+        start_hire(&mut dash);
+        assert!(matches!(type_in(&mut dash, "Dusty"), DashboardAction::HireCowpoke(n, Harness::Claude) if n == "Dusty"));
+
+        dash.harnesses = vec![
+            HarnessKey { key: 'c', harness: Harness::Claude, model: None },
+            HarnessKey { key: 'o', harness: Harness::Codex, model: None },
+        ];
+        start_hire(&mut dash);
+        assert!(matches!(type_in(&mut dash, "Dusty"), DashboardAction::None), "asks next");
+        // The field starts at "claude"; clear it and answer with Codex's key.
+        for _ in 0.."claude".len() {
+            dash.handle_input(KeyCode::Backspace, &[], &[], &[], &[], &no_frames(), &no_stale());
+        }
+        assert!(matches!(type_in(&mut dash, "x"), DashboardAction::None), "not a harness");
+        dash.handle_input(KeyCode::Backspace, &[], &[], &[], &[], &no_frames(), &no_stale());
+        assert!(matches!(type_in(&mut dash, "o"), DashboardAction::HireCowpoke(n, Harness::Codex) if n == "Dusty"));
+
+        // Only Codex installed: no question, and it is Codex.
+        dash.harnesses = vec![HarnessKey { key: 'o', harness: Harness::Codex, model: None }];
+        start_hire(&mut dash);
+        assert!(matches!(type_in(&mut dash, "Dusty"), DashboardAction::HireCowpoke(_, Harness::Codex)));
     }
 
     #[test]

@@ -1,6 +1,14 @@
-//! Session tools for the cowpoke: list, start, read, steer and stop the Claude
-//! sessions in this machine's `yeehaw` tmux session, so the cowpoke can hand
-//! long work to an ordinary, visible session and stay free to talk.
+//! Session tools for the cowpoke: list, start, read, steer and stop the agent
+//! sessions (Claude or Codex) in this machine's `yeehaw` tmux session, so the
+//! cowpoke can hand long work to an ordinary, visible session and stay free
+//! to talk.
+//!
+//! Codex sessions take text by the same rules (typed at an empty prompt, one
+//! message per turn, the rest delivered from its hooks; Codex's Interrupt
+//! counts as a turn's end) and differ in two places. A started session gets
+//! its prompt on the command line, because Codex runs its `SessionStart` hook
+//! at the first turn, not at launch, and nothing is typed into it until that
+//! hook has been seen. And its conversation is read from its rollout file.
 //!
 //! Guardrails, not raw tmux: a session is named by its pane id (`%12`) and
 //! must be one of this machine's Claude windows (never the cowpoke's own).
@@ -177,6 +185,49 @@ pub fn pane_logs<'a>(events: impl IntoIterator<Item = &'a Event>) -> HashMap<Str
     out
 }
 
+/// When `start` opened the session now in `pane`. Events from before then
+/// belong to an earlier session that had the same pane id (they come round
+/// again after a tmux restart), and must not name this one's conversation.
+fn started_at(pane: &str) -> Option<u64> {
+    std::fs::read_to_string(mail_dir(pane).join(".started")).ok()?.trim().parse().ok()
+}
+
+/// What the log says about `pane`'s current session.
+fn pane_log(pane: &str) -> PaneLog {
+    let since = started_at(pane).unwrap_or(0);
+    let events = read_events();
+    pane_logs(events.iter().filter(|e| e.pane == pane && e.t >= since)).remove(pane).unwrap_or_default()
+}
+
+/// A session id safe to put in a path or hand to `codex`: a uuid's
+/// characters only.
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Codex's rollout for a session id: `sessions/YYYY/MM/DD/rollout-…-<id>.jsonl`.
+/// Found by name, without opening any file.
+pub fn codex_rollout_in(sessions: &Path, id: &str) -> Option<PathBuf> {
+    if !valid_session_id(id) {
+        return None;
+    }
+    let suffix = format!("-{id}.jsonl");
+    let mut dirs = vec![(sessions.to_path_buf(), 0u32)];
+    while let Some((dir, depth)) = dirs.pop() {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = e.path();
+            if depth < 3 && path.is_dir() {
+                dirs.push((path, depth + 1));
+            } else if e.file_name().to_string_lossy().starts_with("rollout-")
+                && e.file_name().to_string_lossy().ends_with(&suffix)
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 /// The last week of events, oldest first.
 fn read_events() -> Vec<Event> {
     read_events_in(&config::yeehaw_dir().join("events"), 7)
@@ -205,7 +256,7 @@ fn read_events_in(dir: &Path, days: usize) -> Vec<Event> {
 pub fn transcript_in(projects: &Path, log: &PaneLog) -> Option<PathBuf> {
     let session = log.session.as_deref()?;
     // A session id is a uuid; anything else could walk out of the folder.
-    if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+    if !valid_session_id(session) {
         return None;
     }
     let file = format!("{session}.jsonl");
@@ -324,24 +375,15 @@ pub fn project_dir(project: &str) -> Result<(crate::types::Project, String)> {
     Ok((p, dir))
 }
 
-/// The harness asked for: Claude unless told otherwise. Codex is known but
-/// can't take a prompt here yet.
+/// The harness asked for: Claude unless told otherwise, and only one whose
+/// CLI is installed here.
 pub fn check_harness(harness: Option<&str>, offered: impl Fn(Harness) -> bool) -> Result<Harness> {
     let h = match harness.map(|h| h.trim().to_lowercase()).filter(|h| !h.is_empty()) {
         None => Harness::Claude,
-        Some(h) => Harness::ALL
-            .into_iter()
-            .find(|x| x.name() == h)
-            .with_context(|| format!("unknown harness '{h}'; use \"claude\""))?,
+        Some(h) => Harness::parse(&h).with_context(|| format!("unknown harness '{h}'; use \"claude\" or \"codex\""))?,
     };
     anyhow::ensure!(offered(h), "{} isn't installed on this barn", h.label());
-    match h {
-        Harness::Claude => Ok(h),
-        // TODO(codex): once codex-cowpoke lands, hand a Codex session its mail
-        // with cowpoke::deliver_codex / queue_to_codex (`codex queue --thread
-        // <session> --message <text>`) instead of typing, and allow this.
-        Harness::Codex => anyhow::bail!("Codex sessions need the next Yeehaw (coming); use \"claude\" for now"),
-    }
+    Ok(h)
 }
 
 /// Open a session in `project` and queue `prompt` for it. Returns its id.
@@ -356,16 +398,27 @@ pub fn start(project: &str, prompt: &str, name: Option<&str>, harness: Option<&s
     // The hooks find this binary and this ranch through these.
     let env = [(MAIL_ENV, exe.as_str()), ("YEEHAW_HOME", ranch.as_str())];
     let context = crate::context::build_project_context(&p);
-    let index = tmux::create_agent_window_with_env(harness, None, &dir, &name, &context, &env)?;
+    let model = crate::harness::configured_model(harness);
+    // Codex takes its prompt on the command line (see the module note);
+    // Claude takes it from the mail its SessionStart hook delivers.
+    let argv_prompt = (harness == Harness::Codex).then_some(prompt);
+    // Taken before the window exists: anything its hooks log is from then on.
+    let opened_at = now();
+    let index =
+        tmux::create_agent_window_with_prompt(harness, model.as_deref(), &dir, &name, &context, &env, argv_prompt)?;
     let target = format!("{}:{index}", tmux::YEEHAW_SESSION);
     let out = Command::new("tmux").args(["display-message", "-p", "-t", &target, "#{pane_id}"]).output()?;
     let pane = String::from_utf8_lossy(&out.stdout).trim().to_string();
     anyhow::ensure!(valid_pane(&pane), "opened window {index} but couldn't read its pane id");
     // A pane id can come round again after a tmux restart: start clean.
     let _ = std::fs::remove_dir_all(mail_dir(&pane));
-    // The agent takes a moment to start, and only its SessionStart hook hands
-    // over the prompt, so it's queued before anything can report in.
-    queue(&pane, prompt)?;
+    std::fs::create_dir_all(mail_dir(&pane))?;
+    crate::store::write_atomic(&mail_dir(&pane).join(".started"), &opened_at.to_string())?;
+    if harness == Harness::Claude {
+        // Claude takes a moment to start, and only its SessionStart hook hands
+        // over the prompt, so it's queued before anything can report in.
+        queue(&pane, prompt)?;
+    }
     tmux::set_window_scope(index, &p.name, None);
     let _ = Command::new("tmux").args(["set-option", "-w", "-t", &pane, OPENED_BY, BY_COWPOKE]).output();
     Ok(Session {
@@ -425,6 +478,11 @@ impl Sent {
     }
 }
 
+/// The harness a session window runs.
+fn harness_of(s: &Session) -> Harness {
+    Harness::parse(&s.window_type).unwrap_or_default()
+}
+
 /// Why the box can't take text right now, if it can't.
 fn not_ready(pane: &str) -> Option<String> {
     match signals::read_signal_any_age(pane).map(|s| s.status) {
@@ -439,16 +497,37 @@ fn not_ready(pane: &str) -> Option<String> {
     None
 }
 
+/// Whether a session `start` opened with a command-line prompt is still on
+/// that first prompt: no `SessionStart` logged for its pane since it opened.
+/// Codex reports in only when that turn begins, and has no signal before it,
+/// so without this an early message would be typed into the first turn and
+/// steer it.
+fn still_starting(pane: &str) -> bool {
+    let Some(t0) = started_at(pane) else { return false };
+    !read_events().iter().any(|e| e.pane == pane && e.t >= t0 && e.event == "SessionStart")
+}
+
 /// Type `text` in if the session is at its prompt. `Ok(None)` when it went in.
-fn type_now(pane: &str, text: &str) -> Result<Option<String>> {
+fn type_now(pane: &str, harness: Harness, text: &str) -> Result<Option<String>> {
+    if harness == Harness::Codex {
+        anyhow::ensure!(crate::harness::is_offered(Harness::Codex), "Codex isn't installed on this barn");
+        if still_starting(pane) {
+            return Ok(Some("it's still starting on its first prompt".into()));
+        }
+        let typed = cowpoke::type_into_codex(pane, text, false)?;
+        if typed.is_none() {
+            let _ = signals::write_status(pane, "working");
+        }
+        return Ok(typed);
+    }
     if let Some(why) = not_ready(pane) {
         return Ok(Some(why));
     }
     let before = signals::read_signal_any_age(pane).map(|s| s.updated).unwrap_or(0);
     cowpoke::type_into(pane, text, false)?;
-    if !cowpoke::submitted(pane, before) {
+    if !cowpoke::submitted(pane, before, cowpoke::typed_in_box) {
         let _ = Command::new("tmux").args(["send-keys", "-t", pane, "Enter"]).output();
-        if !cowpoke::submitted(pane, before) {
+        if !cowpoke::submitted(pane, before, cowpoke::typed_in_box) {
             return Ok(Some("couldn't confirm it took the text".into()));
         }
     }
@@ -463,11 +542,11 @@ pub fn deliver(pane: &str) -> Result<Sent> {
     let Some(_lock) = Lock::take(&mail_dir(pane), ".deliver.lock") else {
         return Ok(Sent::Queued("another delivery is under way".into()));
     };
-    if !list().iter().any(|s| s.pane == pane) {
+    let Some(s) = list().into_iter().find(|s| s.pane == pane) else {
         return Ok(Sent::Queued("the session's window is gone".into()));
-    }
+    };
     let Ok(body) = std::fs::read_to_string(&next) else { return Ok(Sent::Empty) };
-    match type_now(pane, &body)? {
+    match type_now(pane, harness_of(&s), &body)? {
         None => {
             let _ = std::fs::remove_file(&next);
             Ok(Sent::Delivered)
@@ -482,13 +561,6 @@ pub fn send(id: &str, text: &str, owner_asked: bool) -> Result<Sent> {
     anyhow::ensure!(!text.trim().is_empty(), "nothing to send");
     let s = find(id)?;
     may_touch(&s, owner_asked, "type into")?;
-    // TODO(codex): Codex takes mail through cowpoke::deliver_codex once codex-cowpoke lands.
-    anyhow::ensure!(
-        s.window_type == Harness::Claude.name(),
-        "{} is a {} session; sending to it needs the next Yeehaw (coming)",
-        s.pane,
-        s.window_type
-    );
     if s.by_cowpoke {
         queue(&s.pane, text)?;
         let ahead = pending(&s.pane).len().saturating_sub(1);
@@ -500,7 +572,7 @@ pub fn send(id: &str, text: &str, owner_asked: bool) -> Result<Sent> {
     let Some(_lock) = Lock::take(&mail_dir(&s.pane), ".deliver.lock") else {
         return Ok(Sent::NotNow("another delivery is under way".into()));
     };
-    Ok(match type_now(&s.pane, text.trim())? {
+    Ok(match type_now(&s.pane, harness_of(&s), text.trim())? {
         None => Sent::Delivered,
         Some(why) => Sent::NotNow(why),
     })
@@ -580,7 +652,7 @@ pub fn cap_newest(lines: &[String], cap: usize) -> String {
     text
 }
 
-fn transcript_events(path: &Path) -> Vec<Value> {
+fn transcript_events(path: &Path, parse: fn(&str) -> Vec<Value>) -> Vec<Value> {
     use std::io::{Read, Seek, SeekFrom};
     const TAIL: u64 = 2 * 1024 * 1024;
     let Ok(mut f) = std::fs::File::open(path) else { return Vec::new() };
@@ -592,7 +664,7 @@ fn transcript_events(path: &Path) -> Vec<Value> {
     let mut buf = Vec::new();
     let _ = f.read_to_end(&mut buf);
     let text = String::from_utf8_lossy(&buf);
-    text.lines().skip(usize::from(start > 0)).flat_map(crate::cowpoke_tail::events_from_line).collect()
+    text.lines().skip(usize::from(start > 0)).flat_map(parse).collect()
 }
 
 /// The bottom of the screen, box-drawing stripped: what a prompt is asking.
@@ -611,8 +683,7 @@ fn screen_tail(pane: &str, lines: usize) -> Option<String> {
 pub fn read(id: &str, turns: Option<u32>) -> Result<String> {
     let s = find(id)?;
     let turns = turns.unwrap_or(3).clamp(1, 20) as usize;
-    let logs = pane_logs(&read_events());
-    let log = logs.get(&s.pane).cloned().unwrap_or_default();
+    let log = pane_log(&s.pane);
     let (status, age) = status_of(&s.pane);
     let mut head = vec![format!(
         "{} · {} · {} · {status}{} · opened by {} · {}",
@@ -636,9 +707,19 @@ pub fn read(id: &str, turns: Option<u32>) -> Result<String> {
         head.push(format!("Waiting on a permission prompt ({tool}):\n{}", screen_tail(&s.pane, 14).unwrap_or_default()));
     }
 
-    let body = match claude_projects().and_then(|p| transcript_in(&p, &log)) {
-        Some(path) => {
-            let lines = summarize(&transcript_events(&path), turns);
+    let transcript = if s.window_type == Harness::Codex.name() {
+        log.session
+            .as_deref()
+            .and_then(|id| codex_rollout_in(&crate::harness::codex_home().join("sessions"), id))
+            .map(|p| (p, crate::cowpoke_tail::codex_events_from_line as fn(&str) -> Vec<Value>))
+    } else {
+        claude_projects()
+            .and_then(|p| transcript_in(&p, &log))
+            .map(|p| (p, crate::cowpoke_tail::events_from_line as fn(&str) -> Vec<Value>))
+    };
+    let body = match transcript {
+        Some((path, parse)) => {
+            let lines = summarize(&transcript_events(&path, parse), turns);
             if lines.is_empty() { "(nothing in its conversation yet)".to_string() } else { cap_newest(&lines, READ_CAP) }
         }
         None => {
@@ -679,7 +760,11 @@ impl Notice {
     fn is_trigger(self, e: &Event) -> bool {
         match self {
             Notice::Done => e.event == "Stop",
-            Notice::Permission => e.event == "Notification" && e.status == "needs",
+            // Claude's `permission_prompt` notification, Codex's
+            // PermissionRequest.
+            Notice::Permission => {
+                matches!(e.event.as_str(), "Notification" | "PermissionRequest") && e.status == "needs"
+            }
         }
     }
 }
@@ -951,6 +1036,9 @@ mod tests {
         evs.push(ev(f, 7, "%12", "PostToolUse", "working"));
         evs.push(ev(f, 8, "%12", "Stop", "waiting"));
         assert_eq!(notice_due(&evs, Notice::Done, Some(&last)).unwrap().1, 8);
+        // Codex's approval prompt counts the same.
+        let codex = [ev(f, 1, "%14", "UserPromptSubmit", "working"), ev(f, 2, "%14", "PermissionRequest", "needs")];
+        assert_eq!(notice_due(&codex, Notice::Permission, None).unwrap().1, 2);
         // An idle reminder is not a permission prompt.
         assert_eq!(notice_due(&[ev(f, 1, "%12", "Notification", "waiting")], Notice::Permission, None), None);
         // Positions compare across days.
@@ -971,11 +1059,11 @@ mod tests {
     }
 
     #[test]
-    fn claude_by_default_and_codex_not_yet() {
+    fn claude_by_default_and_codex_when_installed() {
         let all = |_: Harness| true;
         assert_eq!(check_harness(None, all).unwrap(), Harness::Claude);
         assert_eq!(check_harness(Some(" Claude "), all).unwrap(), Harness::Claude);
-        assert!(check_harness(Some("codex"), all).unwrap_err().to_string().contains("next Yeehaw"));
+        assert_eq!(check_harness(Some("codex"), all).unwrap(), Harness::Codex);
         assert!(check_harness(Some("codex"), |h| h == Harness::Claude).unwrap_err().to_string().contains("isn't installed"));
         assert!(check_harness(None, |_| false).unwrap_err().to_string().contains("Claude isn't installed"));
         assert!(check_harness(Some("emacs"), all).unwrap_err().to_string().contains("unknown harness"));
@@ -1024,5 +1112,80 @@ mod tests {
         let capped = cap_newest(&many, 1000);
         assert!(capped.chars().count() <= 1000 + 20);
         assert!(capped.starts_with("(earlier lines cut)") && capped.ends_with(&many[99]));
+    }
+
+    // ----- Codex -----
+
+    /// A Codex session's conversation is the rollout named by its id, found
+    /// by file name alone; an id that could walk out of the folder finds
+    /// nothing.
+    #[test]
+    fn a_codex_rollout_is_found_by_its_session_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let day = tmp.path().join("2026/12/16");
+        std::fs::create_dir_all(&day).unwrap();
+        let id = "0a1b2c3d-0000-7000-8000-000000000001";
+        let file = day.join(format!("rollout-2026-12-16T10-00-00-{id}.jsonl"));
+        std::fs::write(&file, "{}\n").unwrap();
+        std::fs::write(day.join("rollout-2026-12-16T09-00-00-another.jsonl"), "{}\n").unwrap();
+
+        assert_eq!(codex_rollout_in(tmp.path(), id), Some(file));
+        assert_eq!(codex_rollout_in(tmp.path(), "0a1b2c3d-0000-7000-8000-000000000009"), None);
+        assert_eq!(codex_rollout_in(tmp.path(), "../etc"), None);
+        assert_eq!(codex_rollout_in(tmp.path(), ""), None);
+    }
+
+    /// A pane id comes round again after a tmux restart. The session `start`
+    /// opened there must not be taken for the conversation the old one had:
+    /// only events from after it started name its session.
+    #[test]
+    fn a_started_sessions_log_ignores_the_pane_ids_earlier_life() {
+        crate::testing::with_temp_ranch(|ranch| {
+            let events = ranch.dir.path().join("events");
+            std::fs::create_dir_all(&events).unwrap();
+            let line = |t: u64, session: &str| {
+                format!("{{\"v\":1,\"t\":{t},\"pane\":\"%21\",\"event\":\"SessionStart\",\"status\":\"waiting\",\"cwd\":\"/tmp/example\",\"session\":\"{session}\"}}\n")
+            };
+            std::fs::write(events.join("2026-12-16.jsonl"), line(100, "old-session")).unwrap();
+            assert_eq!(pane_log("%21").session.as_deref(), Some("old-session"), "an owner's window: the log as it stands");
+
+            std::fs::create_dir_all(mail_dir("%21")).unwrap();
+            std::fs::write(mail_dir("%21").join(".started"), "200").unwrap();
+            assert_eq!(pane_log("%21").session, None, "nothing yet from the new session");
+
+            let both = line(100, "old-session") + &line(250, "new-session");
+            std::fs::write(events.join("2026-12-16.jsonl"), both).unwrap();
+            assert_eq!(pane_log("%21").session.as_deref(), Some("new-session"));
+        });
+    }
+
+    #[test]
+    fn a_codex_session_is_refused_where_codex_is_not_installed() {
+        let err = check_harness(Some("codex"), |h| h == Harness::Claude).unwrap_err().to_string();
+        assert_eq!(err, "Codex isn't installed on this barn");
+    }
+
+    /// A Codex session opened with its prompt on the command line takes
+    /// nothing typed until its first turn has reported in: before that a
+    /// message would land in the middle of that turn and steer it.
+    #[test]
+    fn nothing_is_typed_into_a_codex_session_before_its_first_turn_reports_in() {
+        crate::testing::with_temp_ranch(|ranch| {
+            let events = ranch.dir.path().join("events");
+            std::fs::create_dir_all(&events).unwrap();
+            assert!(!still_starting("%22"), "a window start didn't open has no first prompt to wait on");
+
+            std::fs::create_dir_all(mail_dir("%22")).unwrap();
+            std::fs::write(mail_dir("%22").join(".started"), "200").unwrap();
+            let line = |t: u64, event: &str| {
+                format!("{{\"v\":1,\"t\":{t},\"pane\":\"%22\",\"event\":\"{event}\",\"status\":\"waiting\"}}\n")
+            };
+            std::fs::write(events.join("2026-12-16.jsonl"), line(150, "SessionStart")).unwrap();
+            assert!(still_starting("%22"), "a SessionStart from the pane's earlier life doesn't count");
+
+            let both = line(150, "SessionStart") + &line(205, "SessionStart");
+            std::fs::write(events.join("2026-12-16.jsonl"), both).unwrap();
+            assert!(!still_starting("%22"));
+        });
     }
 }
