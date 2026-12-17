@@ -14,6 +14,7 @@ mod critters;
 mod crontab;
 mod editor;
 mod git;
+mod harness;
 mod hooks;
 mod issues;
 mod jobs;

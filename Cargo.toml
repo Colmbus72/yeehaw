@@ -79,6 +79,8 @@ hmac = "0.12"
 
 [dev-dependencies]
 tempfile = "3"
+# Reads back the Codex profile Yeehaw writes (src/harness.rs tests).
+toml = "1"
 
 [profile.release]
 lto = true

@@ -13,6 +13,7 @@ use crate::config;
 use crate::context;
 use crate::crontab;
 use crate::editor;
+use crate::harness::{self, Harness, HarnessKey};
 use crate::remote_grid::{self, RemoteEvent, RemoteStream, RemoteStreams};
 use crate::tmux;
 use crate::types::*;
@@ -34,6 +35,7 @@ use crate::views::issues_view::{IssuesView, IssuesAction};
 use crate::views::ranchhand_detail::{RanchHandDetailView, RanchHandAction};
 use crate::views::trail_view::{TrailView, TrailViewAction};
 use crate::views::vault_view::{VaultView, VaultAction, VaultMode};
+use crate::views::harnesses_view::{HarnessesView, HarnessesAction};
 use crate::vault::crypto;
 
 // ============================================================================
@@ -99,6 +101,12 @@ pub struct App {
     pub claude_splash_prompt: Option<String>,
     pub claude_splash_tools: Option<Vec<String>>,
     pub claude_splash_tick: Option<std::time::Instant>,
+    /// The agent keys on offer (config plus PATH), shared by every view that
+    /// starts an agent. Read when the app starts and when the Harnesses page
+    /// saves — see [`App::load_harness_keys`].
+    pub harness_keys: Vec<HarnessKey>,
+    /// The Harnesses page (`a` on the dashboard), drawn over it while open.
+    pub harnesses_view: Option<HarnessesView>,
     /// Idle ticks counted for the cowpoke's mail check.
     pub mail_ticks: u32,
 }
@@ -158,8 +166,23 @@ impl App {
             claude_splash_prompt: None,
             claude_splash_tools: None,
             claude_splash_tick: None,
+            harness_keys: harness::default_keys(),
+            harnesses_view: None,
             mail_ticks: 0,
         }
+    }
+
+    /// Read the agent keys from config and PATH, and hand them to every view
+    /// that draws or answers them.
+    pub fn load_harness_keys(&mut self) {
+        self.set_harness_keys(harness::load_keys());
+    }
+
+    fn set_harness_keys(&mut self, keys: Vec<HarnessKey>) {
+        self.global_dashboard.harnesses = keys.clone();
+        self.project_view.harnesses = keys.clone();
+        self.livestock_view.harnesses = keys.clone();
+        self.harness_keys = keys;
     }
 
     pub fn reload(&mut self) {
@@ -258,7 +281,11 @@ impl App {
     }
 
     pub fn show_claude_splash(&mut self, window_index: u32, system_prompt: String, tools: Vec<String>) {
-        self.claude_splash = Some(ClaudeSplashState::new());
+        self.show_agent_splash(Harness::Claude, window_index, system_prompt, tools);
+    }
+
+    pub fn show_agent_splash(&mut self, harness: Harness, window_index: u32, system_prompt: String, tools: Vec<String>) {
+        self.claude_splash = Some(ClaudeSplashState::new(harness));
         self.claude_splash_window = Some(window_index);
         self.claude_splash_prompt = Some(system_prompt);
         self.claude_splash_tools = Some(tools);
@@ -575,6 +602,7 @@ fn quit_teardown(
 
 pub fn run(terminal: &mut DefaultTerminal) -> Result<()> {
     let mut app = App::new();
+    app.load_harness_keys();
 
     // A hired cowpoke is always on: wake it if the machine restarted or its
     // window was closed. It resumes its last conversation.
@@ -732,6 +760,16 @@ pub fn run(terminal: &mut DefaultTerminal) -> Result<()> {
                     continue;
                 }
 
+                // Harnesses page: every key is its own while it is open.
+                if let Some(view) = app.harnesses_view.as_mut() {
+                    match view.handle_key(key.code) {
+                        HarnessesAction::None => {}
+                        HarnessesAction::Close => app.harnesses_view = None,
+                        HarnessesAction::Save(bindings) => save_harnesses(&mut app, bindings),
+                    }
+                    continue;
+                }
+
                 // When any view is in edit/input mode, skip global keybinds
                 let in_input_mode = (matches!(app.view, AppView::Global) && app.global_dashboard.is_input_mode())
                     || (matches!(app.view, AppView::Project { .. }) && app.project_view.is_input_mode())
@@ -849,6 +887,11 @@ pub fn run(terminal: &mut DefaultTerminal) -> Result<()> {
                                 }
                                 KeyCode::Char('v') => {
                                     app.open_session_grid(GridScope::All);
+                                    continue;
+                                }
+                                KeyCode::Char('a') => {
+                                    app.harnesses_view =
+                                        Some(HarnessesView::new(config::load_config().harnesses));
                                     continue;
                                 }
                                 _ => {}
@@ -1072,6 +1115,44 @@ fn project_working_dir(project: &Project) -> Result<String, String> {
     Ok(expand_path(&project.path))
 }
 
+/// Start `harness` in its own window, tag the window with its project and
+/// barn, and show the splash that switches to it.
+///
+/// The one path every agent row key takes, so a Codex window gets exactly
+/// what a Claude one does: scope tags for the grid, the splash, and the
+/// binding's model.
+fn start_agent(
+    app: &mut App,
+    harness: Harness,
+    working_dir: &str,
+    window_name: &str,
+    project: &str,
+    barn: Option<&str>,
+    ctx: String,
+) {
+    let model = harness::key_for(&app.harness_keys, harness).and_then(|k| k.model.clone());
+    match tmux::create_agent_window(harness, model.as_deref(), working_dir, window_name, &ctx) {
+        Ok(idx) => {
+            tmux::set_window_scope(idx, project, barn);
+            let tools: Vec<String> = tmux::YEEHAW_MCP_TOOLS.iter()
+                .map(|t| t.strip_prefix("mcp__yeehaw__").unwrap_or(t).to_string())
+                .collect();
+            app.show_agent_splash(harness, idx, ctx, tools);
+        }
+        Err(e) => app.error = Some(format!("Failed to start {}: {:#}", harness.label(), e)),
+    }
+}
+
+/// The Harnesses page changed something: write it, then offer the new keys.
+fn save_harnesses(app: &mut App, bindings: Vec<harness::HarnessBinding>) {
+    let mut cfg = config::load_config();
+    cfg.harnesses = bindings;
+    match config::save_config(&cfg) {
+        Ok(()) => app.load_harness_keys(),
+        Err(e) => app.error = Some(format!("Couldn't save harnesses: {:#}", e)),
+    }
+}
+
 /// Issues view `Enter`: a Claude session in the project, primed with an issue.
 fn open_issue_claude(app: &mut App, project: &Project, ctx: String) {
     let working_dir = match project_working_dir(project) {
@@ -1153,27 +1234,18 @@ fn apply_dashboard_action(app: &mut App, action: DashboardAction) {
                 tmux::connect_to_barn,
             );
         }
-        DashboardAction::NewClaude(project_idx) => {
-            if let Some(project) = app.projects.get(project_idx) {
-                let working_dir = match project_working_dir(project) {
+        DashboardAction::NewAgent(project_idx, harness) => {
+            if let Some(project) = app.projects.get(project_idx).cloned() {
+                let working_dir = match project_working_dir(&project) {
                     Ok(dir) => dir,
                     Err(e) => {
                         app.error = Some(e);
                         return;
                     }
                 };
-                let window_name = format!("{}-claude", project.name);
-                let ctx = context::build_project_context(project);
-                match tmux::create_claude_window_with_context(&working_dir, &window_name, &ctx) {
-                    Ok(idx) => {
-                        tmux::set_window_scope(idx, &project.name, None);
-                        let tools: Vec<String> = tmux::YEEHAW_MCP_TOOLS.iter()
-                            .map(|t| t.strip_prefix("mcp__yeehaw__").unwrap_or(t).to_string())
-                            .collect();
-                        app.show_claude_splash(idx, ctx.clone(), tools);
-                    }
-                    Err(e) => { app.error = Some(format!("Failed to create Claude: {}", e)); }
-                }
+                let window_name = format!("{}-{}", project.name, harness.name());
+                let ctx = context::build_project_context(&project);
+                start_agent(app, harness, &working_dir, &window_name, &project.name, None, ctx);
             }
         }
         DashboardAction::SshToBarn(barn_idx) => {
@@ -1403,21 +1475,13 @@ fn apply_project_action(app: &mut App, project: Project, action: ProjectAction) 
                 app.issues_view.enter(&project);
                 app.navigate(AppView::Issues { project: project.clone() });
             }
-            ProjectAction::NewClaude(ls_idx) => {
+            ProjectAction::NewAgent(ls_idx, harness) => {
                 if let Some(ls) = project.livestock.get(ls_idx).filter(|ls| config::livestock_is_on_this_machine(ls)) {
                     let working_dir = expand_path(&ls.path);
-                    let window_name = format!("{}-{}-claude", project.name, ls.name);
+                    let window_name = format!("{}-{}-{}", project.name, ls.name, harness.name());
                     let ctx = context::build_livestock_context(&project, &ls.name);
-                    match tmux::create_claude_window_with_context(&working_dir, &window_name, &ctx) {
-                        Ok(idx) => {
-                            tmux::set_window_scope(idx, &project.name, config::resolve_livestock_barn(ls));
-                            let tools: Vec<String> = tmux::YEEHAW_MCP_TOOLS.iter()
-                                .map(|t| t.strip_prefix("mcp__yeehaw__").unwrap_or(t).to_string())
-                                .collect();
-                            app.show_claude_splash(idx, ctx.clone(), tools);
-                        }
-                        Err(e) => { app.error = Some(format!("Failed: {}", e)); }
-                    }
+                    let barn = config::resolve_livestock_barn(ls);
+                    start_agent(app, harness, &working_dir, &window_name, &project.name, barn, ctx);
                 }
             }
             ProjectAction::OpenShell(ls_idx) => {
@@ -1805,23 +1869,15 @@ fn apply_livestock_action(
                     source_barn: source_barn.clone(),
                 });
             }
-            LivestockAction::OpenClaude if config::livestock_is_on_this_machine(&livestock) => {
+            LivestockAction::OpenAgent(harness) if config::livestock_is_on_this_machine(&livestock) => {
                 let working_dir = expand_path(&livestock.path);
-                let window_name = format!("{}-{}-claude", project.name, livestock.name);
+                let window_name = format!("{}-{}-{}", project.name, livestock.name, harness.name());
                 let ctx = context::build_livestock_context(&project, &livestock.name);
-                match tmux::create_claude_window_with_context(&working_dir, &window_name, &ctx) {
-                    Ok(idx) => {
-                        tmux::set_window_scope(idx, &project.name, config::resolve_livestock_barn(&livestock));
-                        let tools: Vec<String> = tmux::YEEHAW_MCP_TOOLS.iter()
-                            .map(|t| t.strip_prefix("mcp__yeehaw__").unwrap_or(t).to_string())
-                            .collect();
-                        app.show_claude_splash(idx, ctx.clone(), tools);
-                    }
-                    Err(e) => { app.error = Some(format!("Failed: {}", e)); }
-                }
+                let barn = config::resolve_livestock_barn(&livestock);
+                start_agent(app, harness, &working_dir, &window_name, &project.name, barn, ctx);
             }
             // Not offered for livestock on another barn; the key does nothing.
-            LivestockAction::OpenClaude => {}
+            LivestockAction::OpenAgent(_) => {}
             LivestockAction::OpenShell => {
                 let barn = barn_for_livestock(&livestock, &app.barns, source_barn.as_ref());
                 let window_name = format!("{}-{}", project.name, livestock.name);
@@ -2394,7 +2450,8 @@ pub enum DashboardAction {
     /// barn's connect session — the same path a letter on the session grid
     /// takes.
     JumpToBarnSession { barn: String, window_index: u32 },
-    NewClaude(usize),
+    /// An agent key on a project row: start that harness in the project.
+    NewAgent(usize, Harness),
     SshToBarn(usize),
     ConnectBarn(usize),
     CreateProject(String, String),
@@ -2419,7 +2476,8 @@ pub enum ProjectAction {
     SelectWindow(u32),
     OpenWiki,
     OpenIssues,
-    NewClaude(usize),
+    /// An agent key on a livestock row: start that harness there.
+    NewAgent(usize, Harness),
     OpenShell(usize),
     CreateLivestock(String, String, Option<String>, Option<String>, Option<String>),
     CreateHerd(String), // herd name
@@ -2507,12 +2565,16 @@ fn draw(frame: &mut Frame, app: &mut App) {
             AppView::SessionGrid => "sessiongrid",
             _ => "general",
         };
-        help_overlay::render_help_overlay(frame, area, scope);
+        help_overlay::render_help_overlay(frame, area, scope, &app.harness_keys);
     }
 
     // Confirm dialog (renders on top of everything, including help)
     if let Some(ref dialog) = app.confirm_dialog {
         dialog.render(frame, area);
+    }
+
+    if let Some(view) = &app.harnesses_view {
+        view.render(frame, area);
     }
 
     // Claude splash overlay (renders on top of everything)
@@ -2664,6 +2726,7 @@ fn get_bottom_bar_items(view: &AppView) -> Vec<(&'static str, &'static str)> {
         AppView::Global => vec![
             ("v", "visualizer"),
             ("@", "cowpoke"),
+            ("a", "agents"),
             ("C-s", "sync"),
             ("q", "detach"),
             ("Q", "quit"),
@@ -4029,7 +4092,7 @@ mod tests {
         let mut app = App::new();
         app.projects = vec![pathless_project()];
         app.error = None;
-        apply_dashboard_action(&mut app, DashboardAction::NewClaude(0));
+        apply_dashboard_action(&mut app, DashboardAction::NewAgent(0, Harness::Claude));
         assert_eq!(app.error.as_deref(), Some(NO_PATH));
     }
 

@@ -187,7 +187,7 @@ fn build_snapshot(
             .iter()
             .filter(|w| w.index != 0)
             .map(|w| {
-                let sig = tmux::is_claude_type(&w.window_type).then(|| local_signal(&w.pane_id)).flatten();
+                let sig = tmux::is_agent_type(&w.window_type).then(|| local_signal(&w.pane_id)).flatten();
                 session_json(w, sig.as_ref(), 0, &colors)
             })
             .collect(),
@@ -207,7 +207,7 @@ fn build_snapshot(
                     .windows
                     .iter()
                     .map(|w| {
-                        let sig = tmux::is_claude_type(&w.window_type)
+                        let sig = tmux::is_agent_type(&w.window_type)
                             .then(|| frame.fresh_signal(&w.pane_id).cloned())
                             .flatten();
                         session_json(w, sig.as_ref(), skew, &colors)

@@ -160,18 +160,26 @@ pub fn hook_script_current() -> bool {
 /// simply never fired. That is why the dashboard's working/waiting display
 /// looked like a feature nobody had finished rather than a broken one.
 fn hook_command(status: &str, event: &str) -> serde_json::Value {
+    serde_json::json!({ "type": "command", "command": hook_command_line(status, event) })
+}
+
+/// The shell command one hook runs: `claude-hook STATUS RANCH EVENT`.
+///
+/// Shared by Claude's settings and Codex's profile (`crate::harness`), which
+/// run the same script: it reads only `TMUX_PANE` and a few JSON fields both
+/// CLIs send (`session_id`, `cwd`, `tool_name`).
+pub(crate) fn hook_command_line(status: &str, event: &str) -> String {
     // Both paths are interpolated into a string a shell runs, so both are
     // quoted: a home directory with a space in it would otherwise arrive as two
     // arguments and the ranch would be read as a status. `status` and `event`
-    // are fixed identifiers from this module.
-    let command = format!(
+    // are fixed identifiers from this module and `crate::harness`.
+    format!(
         "{} {} {} {}",
         crate::tmux::single_quote(&hook_script_path().to_string_lossy()),
         status,
         crate::tmux::single_quote(&config::yeehaw_dir().to_string_lossy()),
         event,
-    );
-    serde_json::json!({ "type": "command", "command": command })
+    )
 }
 
 /// Get the Claude settings hooks configuration as JSON.
@@ -619,6 +627,49 @@ mod tests {
             run_hook(dir, "working", "PreToolUse", &input);
             run_hook(dir, "waiting", "SessionStart", "{}");
             assert!(!ask.exists(), "a restarted session keeps an old question");
+        });
+    }
+
+    /// Codex runs this same script from its profile (`crate::harness`), with
+    /// its own events and its own stdin. Fed the JSON Codex sends, a turn
+    /// that stops for approval has to read `needs` until it is approved, and
+    /// the log line has to carry Codex's session id like Claude's.
+    #[test]
+    fn codex_events_drive_the_same_signal() {
+        crate::testing::with_temp_ranch(|ranch| {
+            crate::config::ensure_config_dirs();
+            let dir = ranch.dir.path();
+            let base = r#""session_id":"019b-example","transcript_path":"/tmp/rollout.jsonl","cwd":"/tmp/proj","model":"example-model","permission_mode":"default""#;
+            let status = |event: &str| {
+                crate::harness::CODEX_HOOK_EVENTS
+                    .iter()
+                    .find(|(e, _)| *e == event)
+                    .map(|(_, s)| *s)
+                    .unwrap()
+            };
+            let fire = |event: &str, extra: &str| {
+                let stdin = format!(r#"{{{base},"hook_event_name":"{event}"{extra}}}"#);
+                run_hook(dir, status(event), event, &stdin);
+            };
+            let now = || crate::signals::read_signal("%7").map(|s| s.status);
+
+            fire("SessionStart", r#","source":"startup""#);
+            assert_eq!(now(), Some(crate::signals::SessionStatus::Waiting));
+            fire("UserPromptSubmit", r#","turn_id":"t1","prompt":"my secret plan""#);
+            assert_eq!(now(), Some(crate::signals::SessionStatus::Working));
+            fire("PermissionRequest", r#","turn_id":"t1","tool_name":"shell""#);
+            assert_eq!(now(), Some(crate::signals::SessionStatus::Needs));
+            fire("PostToolUse", r#","turn_id":"t1","tool_name":"shell""#);
+            assert_eq!(now(), Some(crate::signals::SessionStatus::Working));
+            fire("Stop", r#","turn_id":"t1","stop_hook_active":false,"last_assistant_message":"done""#);
+            assert_eq!(now(), Some(crate::signals::SessionStatus::Waiting));
+            fire("SessionEnd", "");
+            assert_eq!(now(), None);
+
+            let lines = event_lines(dir);
+            assert!(lines.iter().all(|l| l["session"] == "019b-example"), "{lines:?}");
+            let raw = serde_json::to_string(&lines).unwrap();
+            assert!(!raw.contains("secret"), "the prompt leaked into the log");
         });
     }
 

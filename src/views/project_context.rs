@@ -10,6 +10,7 @@ use crate::components::path_input::{self, PathInputState, PathInputAction};
 use crate::components::text_input::TextInput;
 use crate::config;
 use crate::git;
+use crate::harness::{self, HarnessKey};
 use crate::tmux::{self, TmuxWindow};
 use crate::types::*;
 
@@ -48,6 +49,8 @@ enum InputMode {
 }
 
 pub struct ProjectContextView {
+    /// The agent keys a livestock row answers to. Set by the app from config.
+    pub harnesses: Vec<HarnessKey>,
     focused_panel: FocusedPanel,
     livestock_state: ListState,
     sessions_state: ListState,
@@ -80,6 +83,7 @@ pub struct ProjectContextView {
 impl ProjectContextView {
     pub fn new() -> Self {
         Self {
+            harnesses: harness::default_keys(),
             focused_panel: FocusedPanel::Livestock,
             livestock_state: ListState::new(),
             sessions_state: ListState::new(),
@@ -134,7 +138,7 @@ impl ProjectContextView {
     /// then filtered — with the index into `project.livestock` each one stands
     /// for. `None` for the divider.
     fn livestock_rows(&self, project: &Project) -> (Vec<ListItem>, Vec<Option<usize>>) {
-        let (items, data) = build_livestock_rows(&project.livestock);
+        let (items, data) = build_livestock_rows(&project.livestock, &self.harnesses);
         let (items, map) = list::filter_items(items, &self.filter_for(FocusedPanel::Livestock));
         (items, map.into_iter().map(|i| data[i]).collect())
     }
@@ -346,12 +350,14 @@ impl ProjectContextView {
                     KeyCode::Char('k') => self.livestock_state.select_prev_selectable(&items),
                     KeyCode::Char('g') => self.livestock_state.select_first_selectable(&items),
                     KeyCode::Char('G') => self.livestock_state.select_last_selectable(&items),
-                    // Claude starts in a directory on this machine, so it is
-                    // only offered for livestock that lives here.
-                    KeyCode::Char('c') => {
-                        if let Some(idx) = selected_ls(&self.livestock_state) {
+                    // An agent starts in a directory on this machine, so it
+                    // is only offered for livestock that lives here.
+                    KeyCode::Char(c) if harness::harness_for(&self.harnesses, c).is_some() => {
+                        if let (Some(idx), Some(h)) =
+                            (selected_ls(&self.livestock_state), harness::harness_for(&self.harnesses, c))
+                        {
                             if project.livestock.get(idx).is_some_and(config::livestock_is_on_this_machine) {
-                                return ProjectAction::NewClaude(idx);
+                                return ProjectAction::NewAgent(idx, h);
                             }
                         }
                     }
@@ -1015,14 +1021,14 @@ fn build_ranchhand_items(ranchhands: &[RanchHand]) -> Vec<ListItem> {
 /// divider — everything on other barns, each half in its stored order. The
 /// second list is the index into `livestock` each row stands for; `None` for
 /// the divider, which is a [`RowStyle::Heading`] so the cursor steps over it.
-fn build_livestock_rows(livestock: &[Livestock]) -> (Vec<ListItem>, Vec<Option<usize>>) {
+fn build_livestock_rows(livestock: &[Livestock], harnesses: &[HarnessKey]) -> (Vec<ListItem>, Vec<Option<usize>>) {
     let (local, remote): (Vec<usize>, Vec<usize>) =
         (0..livestock.len()).partition(|&i| config::livestock_is_on_this_machine(&livestock[i]));
 
     let mut items = Vec::with_capacity(livestock.len() + 1);
     let mut data = Vec::with_capacity(livestock.len() + 1);
     for &i in &local {
-        items.push(livestock_item(&livestock[i]));
+        items.push(livestock_item(&livestock[i], harnesses));
         data.push(Some(i));
     }
     if !local.is_empty() && !remote.is_empty() {
@@ -1035,13 +1041,13 @@ fn build_livestock_rows(livestock: &[Livestock]) -> (Vec<ListItem>, Vec<Option<u
         data.push(None);
     }
     for &i in &remote {
-        items.push(livestock_item(&livestock[i]));
+        items.push(livestock_item(&livestock[i], harnesses));
         data.push(Some(i));
     }
     (items, data)
 }
 
-fn livestock_item(ls: &Livestock) -> ListItem {
+fn livestock_item(ls: &Livestock, harnesses: &[HarnessKey]) -> ListItem {
     // `local` covers every spelling of "on this machine", adoption's real
     // barn name included. The column says here-or-elsewhere; it is not the
     // place the user learns their own machine's name.
@@ -1053,10 +1059,9 @@ fn livestock_item(ls: &Livestock) -> ListItem {
         status: Some(ItemStatus::Active),
         meta: Some(barn_info),
         actions: if config::livestock_is_on_this_machine(ls) {
-            vec![
-                RowAction { key: "c".to_string(), label: "claude".to_string() },
-                RowAction { key: "s".to_string(), label: "shell".to_string() },
-            ]
+            let mut actions = harness::row_actions(harnesses);
+            actions.push(RowAction { key: "s".to_string(), label: "shell".to_string() });
+            actions
         } else {
             vec![RowAction { key: "s".to_string(), label: "shell".to_string() }]
         },
@@ -1174,16 +1179,32 @@ mod tests {
         ];
 
         // [0] here   [1] ── remote ──   [2] there
-        let (items, _) = build_livestock_rows(&project.livestock);
+        let (items, _) = build_livestock_rows(&project.livestock, &harness::default_keys());
         let keys = |i: usize| items[i].actions.iter().map(|a| a.key.clone()).collect::<Vec<_>>();
         assert_eq!(keys(0), vec!["c", "s"]);
         assert_eq!(keys(2), vec!["s"], "a remote livestock must not offer claude");
 
         let mut view = ProjectContextView::new();
         view.livestock_state.selected = 0;
-        assert!(matches!(view.handle_input(KeyCode::Char('c'), &project, &[], &[]), ProjectAction::NewClaude(0)));
+        assert!(matches!(
+            view.handle_input(KeyCode::Char('c'), &project, &[], &[]),
+            ProjectAction::NewAgent(0, harness::Harness::Claude)
+        ));
         view.livestock_state.selected = 2;
         assert!(matches!(view.handle_input(KeyCode::Char('c'), &project, &[], &[]), ProjectAction::None));
+
+        // A second harness follows the same here-only rule.
+        view.harnesses.push(harness::HarnessKey { key: 'o', harness: harness::Harness::Codex, model: None });
+        assert!(matches!(view.handle_input(KeyCode::Char('o'), &project, &[], &[]), ProjectAction::None));
+        view.livestock_state.selected = 0;
+        assert!(matches!(
+            view.handle_input(KeyCode::Char('o'), &project, &[], &[]),
+            ProjectAction::NewAgent(0, harness::Harness::Codex)
+        ));
+        let (items, _) = build_livestock_rows(&project.livestock, &view.harnesses);
+        let keys = |i: usize| items[i].actions.iter().map(|a| a.key.clone()).collect::<Vec<_>>();
+        assert_eq!(keys(0), vec!["c", "o", "s"]);
+        assert_eq!(keys(2), vec!["s"]);
     }
 
     /// The livestock column says here-or-elsewhere. Adoption renames this
@@ -1210,7 +1231,7 @@ mod tests {
         away.barn = Some("pi".into());
 
         let metas = |ls: &[Livestock]| -> Vec<String> {
-            build_livestock_rows(ls).0
+            build_livestock_rows(ls, &harness::default_keys()).0
                 .into_iter()
                 .filter(|i| i.selectable())
                 .map(|i| i.meta.unwrap_or_default())
@@ -1241,7 +1262,7 @@ mod tests {
             livestock_on("near", Some("imac")),
         ];
 
-        let (items, data) = build_livestock_rows(&project.livestock);
+        let (items, data) = build_livestock_rows(&project.livestock, &harness::default_keys());
         let labels: Vec<_> = items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels, ["near", "── remote ──", "far"]);
         assert_eq!(data, [Some(1), None, Some(0)]);
