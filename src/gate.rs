@@ -217,7 +217,7 @@ pub fn run() -> ! {
 /// sshd runs forced commands with no locale at all, and tmux then prints the
 /// tabs in `list-windows -F` as `_`. Yeehaw couldn't read its own window list,
 /// took the cowpoke for asleep and started a second one on every message.
-fn utf8_locale(var: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+pub(crate) fn utf8_locale(var: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
     // The first of these that is set decides, as it does for tmux.
     let current = ["LC_ALL", "LC_CTYPE", "LANG"].iter().find_map(|k| var(k).filter(|v| !v.is_empty()));
     let utf8 = current.map(|v| {
@@ -231,7 +231,7 @@ fn utf8_locale(var: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
 }
 
 /// sshd gives forced commands a thin PATH; yeehaw needs tmux and friends.
-fn child_path() -> String {
+pub(crate) fn child_path() -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     let base = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
     format!("{home}/.local/bin:{home}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:{base}")
