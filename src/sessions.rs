@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 
 use crate::config;
 use crate::cowpoke;
+use crate::harness::Harness;
 use crate::signals::{self, SessionStatus};
 use crate::tmux;
 
@@ -74,7 +75,7 @@ fn sessions_from(lines: &str) -> Vec<Session> {
     lines
         .lines()
         .filter_map(parse_line)
-        .filter(|s| tmux::is_claude_type(&s.window_type) && s.window_type != cowpoke::WINDOW_TYPE)
+        .filter(|s| tmux::is_agent_type(&s.window_type) && s.window_type != cowpoke::WINDOW_TYPE)
         .collect()
 }
 
@@ -97,7 +98,7 @@ pub fn find(id: &str) -> Result<Session> {
     list()
         .into_iter()
         .find(|s| s.pane == id)
-        .with_context(|| format!("no Claude session {id} on this barn (the cowpoke's own window isn't one); see list_sessions"))
+        .with_context(|| format!("no agent session {id} on this barn (the cowpoke's own window isn't one); see list_sessions"))
 }
 
 // ---------------------------------------------------------------------------
@@ -323,65 +324,55 @@ pub fn project_dir(project: &str) -> Result<(crate::types::Project, String)> {
     Ok((p, dir))
 }
 
-/// The window's command: Yeehaw's usual Claude command, with the env its hooks
-/// need to find this binary and this ranch, and the project's context.
-fn session_command(exe: &str, ranch: &str, base: &str, context: &str) -> String {
-    let mut cmd = format!("{MAIL_ENV}={} YEEHAW_HOME={} {base}", tmux::single_quote(exe), tmux::single_quote(ranch));
-    if !context.is_empty() {
-        cmd.push_str(" --system-prompt ");
-        cmd.push_str(&tmux::shell_escape(context));
+/// The harness asked for: Claude unless told otherwise. Codex is known but
+/// can't take a prompt here yet.
+pub fn check_harness(harness: Option<&str>, offered: impl Fn(Harness) -> bool) -> Result<Harness> {
+    let h = match harness.map(|h| h.trim().to_lowercase()).filter(|h| !h.is_empty()) {
+        None => Harness::Claude,
+        Some(h) => Harness::ALL
+            .into_iter()
+            .find(|x| x.name() == h)
+            .with_context(|| format!("unknown harness '{h}'; use \"claude\""))?,
+    };
+    anyhow::ensure!(offered(h), "{} isn't installed on this barn", h.label());
+    match h {
+        Harness::Claude => Ok(h),
+        // TODO(codex): once codex-cowpoke lands, hand a Codex session its mail
+        // with cowpoke::deliver_codex / queue_to_codex (`codex queue --thread
+        // <session> --message <text>`) instead of typing, and allow this.
+        Harness::Codex => anyhow::bail!("Codex sessions need the next Yeehaw (coming); use \"claude\" for now"),
     }
-    cmd
 }
 
-pub fn check_harness(harness: Option<&str>) -> Result<()> {
-    match harness.map(|h| h.trim().to_lowercase()) {
-        None => Ok(()),
-        Some(h) if h.is_empty() || h == "claude" => Ok(()),
-        Some(h) => anyhow::bail!("harness '{h}' isn't available; only \"claude\" for now (Codex sessions are coming)"),
-    }
-}
-
-/// Open a Claude session in `project` and queue `prompt` for it. Returns its id.
+/// Open a session in `project` and queue `prompt` for it. Returns its id.
 pub fn start(project: &str, prompt: &str, name: Option<&str>, harness: Option<&str>) -> Result<Session> {
-    check_harness(harness)?;
+    let harness = check_harness(harness, crate::harness::is_offered)?;
     anyhow::ensure!(!prompt.trim().is_empty(), "a session needs a prompt");
     let (p, dir) = project_dir(project)?;
     anyhow::ensure!(tmux::yeehaw_session_exists(), "the yeehaw tmux session isn't running on this barn");
-    let name = clean_name(name.unwrap_or(&format!("{}-claude", p.name)));
+    let name = clean_name(name.unwrap_or(&format!("{}-{}", p.name, harness.name())));
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "yeehaw".into());
     let ranch = config::yeehaw_dir().to_string_lossy().to_string();
-    let cmd = session_command(&exe, &ranch, &tmux::claude_base_command(), &crate::context::build_project_context(&p));
-
-    let out = Command::new("tmux")
-        .args([
-            "new-window", "-a", "-d",
-            "-P", "-F", "#{window_index}\t#{pane_id}",
-            "-t", tmux::YEEHAW_SESSION,
-            "-n", &name,
-            "-c", &dir,
-            &cmd,
-        ])
-        .output()
-        .context("couldn't open the session's window")?;
-    tmux::check_tmux_ok(&out, "open the session's window")?;
-    let printed = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let (idx, pane) = printed.split_once('\t').context("tmux didn't say which window it opened")?;
-    let index: u32 = idx.parse().context("tmux printed an odd window index")?;
-    let pane = pane.to_string();
+    // The hooks find this binary and this ranch through these.
+    let env = [(MAIL_ENV, exe.as_str()), ("YEEHAW_HOME", ranch.as_str())];
+    let context = crate::context::build_project_context(&p);
+    let index = tmux::create_agent_window_with_env(harness, None, &dir, &name, &context, &env)?;
+    let target = format!("{}:{index}", tmux::YEEHAW_SESSION);
+    let out = Command::new("tmux").args(["display-message", "-p", "-t", &target, "#{pane_id}"]).output()?;
+    let pane = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    anyhow::ensure!(valid_pane(&pane), "opened window {index} but couldn't read its pane id");
     // A pane id can come round again after a tmux restart: start clean.
     let _ = std::fs::remove_dir_all(mail_dir(&pane));
-    // Claude takes a moment to start, and only its SessionStart hook hands
+    // The agent takes a moment to start, and only its SessionStart hook hands
     // over the prompt, so it's queued before anything can report in.
     queue(&pane, prompt)?;
-    tmux::set_window_type_pub(index, "claude");
     tmux::set_window_scope(index, &p.name, None);
     let _ = Command::new("tmux").args(["set-option", "-w", "-t", &pane, OPENED_BY, BY_COWPOKE]).output();
     Ok(Session {
         index,
         pane,
         name,
-        window_type: "claude".into(),
+        window_type: harness.name().into(),
         project: p.name.clone(),
         barn: tmux::window_barn_tag(None).to_string(),
         by_cowpoke: true,
@@ -491,6 +482,13 @@ pub fn send(id: &str, text: &str, owner_asked: bool) -> Result<Sent> {
     anyhow::ensure!(!text.trim().is_empty(), "nothing to send");
     let s = find(id)?;
     may_touch(&s, owner_asked, "type into")?;
+    // TODO(codex): Codex takes mail through cowpoke::deliver_codex once codex-cowpoke lands.
+    anyhow::ensure!(
+        s.window_type == Harness::Claude.name(),
+        "{} is a {} session; sending to it needs the next Yeehaw (coming)",
+        s.pane,
+        s.window_type
+    );
     if s.by_cowpoke {
         queue(&s.pane, text)?;
         let ahead = pending(&s.pane).len().saturating_sub(1);
@@ -858,17 +856,18 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_windows_are_sessions_and_never_the_cowpokes_own() {
+    fn only_agent_windows_are_sessions_and_never_the_cowpokes_own() {
         let lines = [
             "1\t%3\tclaude\tporch\tlocal\tcowpoke\tporch-claude",
             "2\t%4\tcowpoke\t\t\t\tcowpoke-dusty",
             "3\t%5\tshell\tporch\tlocal\t\tporch-shell",
             "4\t%6\tclaude\t\t\t\tname\twith a tab",
+            "5\t%7\tcodex\tporch\tlocal\t\tporch-codex",
             "not a window line",
         ]
         .join("\n");
         let got = sessions_from(&lines);
-        assert_eq!(got.iter().map(|s| s.pane.as_str()).collect::<Vec<_>>(), ["%3", "%6"]);
+        assert_eq!(got.iter().map(|s| s.pane.as_str()).collect::<Vec<_>>(), ["%3", "%6", "%7"]);
         assert!(got[0].by_cowpoke && !got[1].by_cowpoke);
         assert_eq!((got[0].project.as_str(), got[0].barn.as_str()), ("porch", "local"));
         assert_eq!(got[1].name, "name\twith a tab");
@@ -972,18 +971,14 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_sessions_for_now() {
-        assert!(check_harness(None).is_ok());
-        assert!(check_harness(Some("Claude")).is_ok());
-        assert!(check_harness(Some("codex")).unwrap_err().to_string().contains("Codex"));
-    }
-
-    #[test]
-    fn the_command_carries_the_mail_binary_and_the_ranch() {
-        let cmd = session_command("/opt/yeehaw it's", "/Users/alex/.yeehaw", "claude --settings x", "Project: porch");
-        assert!(cmd.starts_with("YEEHAW_SESSION_MAIL='/opt/yeehaw it'\\''s' YEEHAW_HOME='/Users/alex/.yeehaw' claude --settings x --system-prompt "), "{cmd}");
-        let out = Command::new("sh").arg("-c").arg(format!("{} sh -c 'printf %s \"$YEEHAW_SESSION_MAIL|$YEEHAW_HOME\"'", &cmd[..cmd.find(" claude").unwrap()])).output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "/opt/yeehaw it's|/Users/alex/.yeehaw");
+    fn claude_by_default_and_codex_not_yet() {
+        let all = |_: Harness| true;
+        assert_eq!(check_harness(None, all).unwrap(), Harness::Claude);
+        assert_eq!(check_harness(Some(" Claude "), all).unwrap(), Harness::Claude);
+        assert!(check_harness(Some("codex"), all).unwrap_err().to_string().contains("next Yeehaw"));
+        assert!(check_harness(Some("codex"), |h| h == Harness::Claude).unwrap_err().to_string().contains("isn't installed"));
+        assert!(check_harness(None, |_| false).unwrap_err().to_string().contains("Claude isn't installed"));
+        assert!(check_harness(Some("emacs"), all).unwrap_err().to_string().contains("unknown harness"));
     }
 
     #[test]

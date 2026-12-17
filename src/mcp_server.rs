@@ -482,7 +482,7 @@ struct StartSessionParams {
     prompt: String,
     /// Window name, short and specific (e.g. "porch-tests"). Default: <project>-claude
     name: Option<String>,
-    /// Only "claude" for now
+    /// "claude" (default). "codex" needs the next Yeehaw
     harness: Option<String>,
 }
 
@@ -1805,7 +1805,7 @@ impl YeehawServer {
 
     // === Session Tools (see sessions.rs) ===
 
-    #[tool(description = "List the Claude sessions on this barn (windows in the yeehaw tmux session, not yours): id, window name, project@barn, status (working / waiting / needs you / error / unknown) with time since its last report, who opened it, and its folder")]
+    #[tool(description = "List the agent sessions on this barn (Claude and Codex windows in the yeehaw tmux session, not yours): id, window name, project@barn, status (working / waiting / needs you / error / unknown) with time since its last report, who opened it, and its folder")]
     async fn list_sessions(&self) -> Result<CallToolResult, McpError> {
         ok_text(&crate::sessions::list_text())
     }
