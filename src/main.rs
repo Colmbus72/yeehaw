@@ -1,4 +1,5 @@
 mod app;
+mod authorized_keys;
 mod barn_color;
 mod config;
 mod connect;
@@ -220,7 +221,7 @@ fn handle_cowpoke_subcommand(args: &[String]) {
             None => fail(anyhow::anyhow!("usage: yeehaw cowpoke untrust <name>")),
         },
         Some("trusted") => {
-            for c in cowpoke_mail::trusted_in(&cowpoke_mail::authorized_keys()) {
+            for c in cowpoke_mail::trusted_in(&cowpoke_mail::authorized_keys()).unwrap_or_else(|e| fail(e)) {
                 println!("{}  {}", c.name, c.fingerprint);
                 for w in c.warnings() {
                     println!("  \x1b[33mwarning:\x1b[0m {w}");
@@ -278,7 +279,12 @@ fn handle_cowpoke_subcommand(args: &[String]) {
                 called: flag("--called"),
             };
             match cowpoke_mail::pair(&p) {
-                Ok(report) => print!("{report}"),
+                Ok(done) => {
+                    print!("{}", done.report);
+                    if !done.ok {
+                        std::process::exit(1);
+                    }
+                }
                 Err(e) => fail(e),
             }
         }
