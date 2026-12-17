@@ -1840,7 +1840,7 @@ mod tests {
         input(&mut dash, KeyCode::Char('/'));
         assert!(dash.is_input_mode());
         // `1` would switch to the local session if it were not text.
-        for c in ['s', 'm', '1'] {
+        for c in ['s', 'l', '1'] {
             assert!(matches!(input(&mut dash, KeyCode::Char(c)), DashboardAction::None));
         }
         input(&mut dash, KeyCode::Backspace);

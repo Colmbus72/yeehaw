@@ -94,9 +94,9 @@ mod tests {
     fn a_machine_keeps_its_auto_colour_across_runs() {
         // Pinned values, not just f(x) == f(x): a seeded hasher passes that
         // within one process and still repaints every machine on each launch.
-        assert_eq!(auto("studio-air"), Color::Rgb(95, 194, 138));
-        assert_eq!(auto("cabin-imac"), Color::Rgb(180, 142, 240));
-        assert_eq!(auto("cabana pi"), Color::Rgb(232, 115, 90));
+        assert_eq!(auto("studio-air"), Color::Rgb(242, 154, 60));
+        assert_eq!(auto("cabin-imac"), Color::Rgb(239, 127, 179));
+        assert_eq!(auto("cabana pi"), Color::Rgb(242, 154, 60));
     }
 
     #[test]

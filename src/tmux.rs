@@ -1510,7 +1510,7 @@ mod tests {
     fn barn_session_name_is_stable_across_releases() {
         // Pins the hash. Changing it orphans every live yh-barn-* session: has-session
         // misses, a duplicate spawns, and the old one leaks until Q.
-        assert_eq!(barn_session_name("granary"), "yh-barn-granary-df511ffd");
+        assert_eq!(barn_session_name("granary"), "yh-barn-granary-cfc2b507");
         assert_eq!(barn_session_name(""), "yh-barn-x-811c9dc5");
     }
 

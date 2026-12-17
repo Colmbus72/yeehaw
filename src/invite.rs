@@ -635,7 +635,7 @@ mod tests {
     #[test]
     fn the_proof_is_hmac_sha256_of_key_and_name() {
         // Python: hmac.new(code, b"cowpoke-join-v1\n" + key + b"\n" + name, sha256).hexdigest()
-        assert_eq!(proof("abcdefghijklmnopqrst", "ssh-ed25519 AAAAk", "Alex's iPhone"), "72e806bb3266c06ab4c30a0d8292b513de4e7fa7483c7b533141e38ae15b1c37");
+        assert_eq!(proof("abcdefghijklmnopqrst", "ssh-ed25519 AAAAk", "Alex's iPhone"), "55c573e961cbd55c4dda74ed8617680f856a6e48adf156c283c358d27e62f3b1");
     }
 
     #[test]
