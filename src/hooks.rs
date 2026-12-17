@@ -102,6 +102,29 @@ EVENTS_DIR="$RANCH_DIR/events"
 mkdir -p "$EVENTS_DIR"
 # One short line per append: O_APPEND keeps concurrent hooks from interleaving.
 printf '%s}\n' "$LINE" >> "$EVENTS_DIR/$(date +%Y-%m-%d).jsonl"
+
+# ---- Sessions a cowpoke opened (start_session) -----------------------------
+# YEEHAW_SESSION_MAIL is set only in those windows and names the yeehaw binary
+# that opened them. When one reports in or ends a turn with mail queued, it
+# gets the next message. Otherwise, when its turn ends or it hits a permission
+# prompt, the cowpoke is told (once). Both detach: Claude kills a hook's
+# children, and the session must be back at its prompt first. Last in the
+# script so the event above is already in the log.
+if [ -n "${YEEHAW_SESSION_MAIL:-}" ]; then
+  SESSION_MAIL_DIR="$RANCH_DIR/session-mail/${PANE_ID//[^a-zA-Z0-9]/_}"
+  SESSION_NOTICE=""
+  if { [ "$EVENT" = "Stop" ] || [ "$EVENT" = "SessionStart" ]; } \
+     && ls "$SESSION_MAIL_DIR/"*.msg >/dev/null 2>&1; then
+    YEEHAW_HOME="$RANCH_DIR" "$YEEHAW_SESSION_MAIL" session deliver --pane "$PANE_ID" --later </dev/null >/dev/null 2>&1
+  elif [ "$EVENT" = "Stop" ]; then
+    SESSION_NOTICE="Stop"
+  elif [ "$EVENT" = "Notification" ] && [ "$STATUS" = "needs" ]; then
+    SESSION_NOTICE="Permission"
+  fi
+  if [ -n "$SESSION_NOTICE" ]; then
+    YEEHAW_HOME="$RANCH_DIR" "$YEEHAW_SESSION_MAIL" session notify --pane "$PANE_ID" --event "$SESSION_NOTICE" --later </dev/null >/dev/null 2>&1
+  fi
+fi
 "#;
 
 pub fn hooks_dir() -> PathBuf {
@@ -761,6 +784,53 @@ mod tests {
             assert!(wait(), "the cowpoke's Stop hook should deliver");
             let got = std::fs::read_to_string(&marker).unwrap();
             assert_eq!(got.trim(), format!("cowpoke deliver --later {}", dir.display()));
+        });
+    }
+
+    /// Only windows a cowpoke opened carry YEEHAW_SESSION_MAIL. In those, a
+    /// turn's end hands over queued mail, or with none tells the cowpoke; a
+    /// permission prompt tells it too. Without the variable, nothing runs.
+    #[test]
+    fn a_cowpoke_opened_session_gets_its_mail_and_reports_back() {
+        crate::testing::with_temp_ranch(|ranch| {
+            crate::config::ensure_config_dirs();
+            let dir = ranch.dir.path();
+            let calls = dir.join("calls");
+            let fake = dir.join("fake-yeehaw");
+            std::fs::write(&fake, format!("#!/bin/sh\necho \"$* $YEEHAW_HOME\" >> '{}'\n", calls.display())).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let run = |status: &str, event: &str, mail: bool| {
+                let _ = std::fs::remove_file(&calls);
+                let mut c = std::process::Command::new(super::hook_script_path());
+                c.args([status, &dir.to_string_lossy(), event])
+                    .env("HOME", dir)
+                    .env("TMUX_PANE", "%9")
+                    .env_remove("YEEHAW_COWPOKE")
+                    .env_remove("YEEHAW_SESSION_MAIL")
+                    .stdin(std::process::Stdio::null());
+                if mail {
+                    c.env("YEEHAW_SESSION_MAIL", &fake);
+                }
+                assert!(c.output().unwrap().status.success());
+                std::fs::read_to_string(&calls).unwrap_or_default().trim().to_string()
+            };
+            let d = dir.display();
+
+            assert_eq!(run("waiting", "Stop", false), "", "an ordinary session runs nothing");
+            assert_eq!(run("needs", "Notification", false), "");
+            assert_eq!(run("waiting", "Stop", true), format!("session notify --pane %9 --event Stop --later {d}"));
+            assert_eq!(run("needs", "Notification", true), format!("session notify --pane %9 --event Permission --later {d}"));
+            assert_eq!(run("waiting", "Notification", true), "", "an idle reminder is no news");
+            assert_eq!(run("working", "UserPromptSubmit", true), "");
+            assert_eq!(run("waiting", "SessionStart", true), "", "nothing queued, nothing to hand over");
+
+            let mail = dir.join("session-mail/_9");
+            std::fs::create_dir_all(&mail).unwrap();
+            std::fs::write(mail.join("1-1.msg"), "run the tests").unwrap();
+            assert_eq!(run("waiting", "SessionStart", true), format!("session deliver --pane %9 --later {d}"));
+            assert_eq!(run("waiting", "Stop", true), format!("session deliver --pane %9 --later {d}"), "mail first; no notice yet");
+            assert_eq!(run("waiting", "Stop", false), "");
         });
     }
 
