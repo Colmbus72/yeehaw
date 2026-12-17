@@ -100,3 +100,20 @@ fn receive_only_ever_speaks_for_a_cowpoke() {
     }
     assert!(inbox(home.path()).is_empty());
 }
+
+#[test]
+fn a_sender_with_twenty_messages_waiting_is_refused_until_some_are_read() {
+    let home = ranch();
+    for i in 0..20 {
+        let out = receive(home.path(), &["--from", "cowpoke@porch"], "", format!("message {i}").as_bytes());
+        assert!(out.status.success(), "{i}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let out = receive(home.path(), &["--from", "cowpoke@porch"], "", b"one too many");
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("20 of your messages are still waiting"), "{err}");
+    assert_eq!(inbox(home.path()).len(), 20);
+    // Another cowpoke's mail still gets in.
+    assert!(receive(home.path(), &["--from", "cowpoke@saddlebag"], "", b"howdy").status.success());
+    assert_eq!(inbox(home.path()).len(), 21);
+}

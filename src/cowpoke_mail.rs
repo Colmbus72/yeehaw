@@ -246,18 +246,103 @@ pub fn untrust_in(path: &Path, name: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// The trusted cowpokes, with their keys' fingerprints.
-pub fn trusted_in(path: &Path) -> Vec<(String, String)> {
+/// A trusted cowpoke's line in `authorized_keys`, and what may be wrong with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trusted {
+    pub name: String,
+    /// `SHA256:…`, or `?` when the key doesn't read.
+    pub fingerprint: String,
+    /// 1-based line number.
+    pub line: usize,
+    /// The yeehaw its forced command runs.
+    pub exe: Option<String>,
+    /// `exe` is gone (an upgrade moved it, say): mail from it fails.
+    pub exe_missing: bool,
+    /// The first other, non-cowpoke line with the same key (added by hand).
+    pub also_on: Option<usize>,
+}
+
+impl Trusted {
+    /// What the owner should know about this line, one sentence each.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut w = Vec::new();
+        if self.exe_missing {
+            w.push(format!(
+                "its forced command runs {}, which no longer exists, so its mail fails. Fix: run `yeehaw cowpoke pair {}` again, or `yeehaw cowpoke trust <its key> --as {}` here.",
+                self.exe.as_deref().unwrap_or("?"),
+                self.name,
+                self.name
+            ));
+        }
+        if let Some(other) = self.also_on {
+            let (first, which) = if other < self.line {
+                (other, "the other line, so this key gets past the forced command")
+            } else {
+                (self.line, "the cowpoke line, so the other line does nothing for this key")
+            };
+            w.push(format!(
+                "its key is also on line {other}, which isn't a cowpoke's. sshd uses whichever line comes first: line {first}, {which}. Remove one of them."
+            ));
+        }
+        w
+    }
+}
+
+/// The trusted cowpokes in an `authorized_keys` file.
+pub fn trusted_in(path: &Path) -> Vec<Trusted> {
     let existing = std::fs::read_to_string(path).unwrap_or_default();
-    existing
-        .lines()
-        .filter_map(|l| {
+    let lines: Vec<&str> = existing.lines().collect();
+    lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| {
             let name = line_name(l)?;
             let key = l.split_whitespace().skip_while(|w| *w != "ssh-ed25519").take(2).collect::<Vec<_>>().join(" ");
-            let fp = crate::invite::fingerprint(&key).map(|f| format!("SHA256:{f}")).unwrap_or_else(|_| "?".into());
-            Some((name.to_string(), fp))
+            let fingerprint = crate::invite::fingerprint(&key).map(|f| format!("SHA256:{f}")).unwrap_or_else(|_| "?".into());
+            let exe = forced_program(l);
+            let exe_missing = exe.as_deref().is_some_and(|e| !Path::new(e).exists());
+            let blob = key.split_whitespace().nth(1).unwrap_or_default();
+            let also_on = lines
+                .iter()
+                .enumerate()
+                .find(|(j, o)| *j != i && !blob.is_empty() && has_key(o, blob) && line_name(o).is_none() && !o.trim_start().starts_with('#'))
+                .map(|(j, _)| j + 1);
+            Some(Trusted { name: name.to_string(), fingerprint, line: i + 1, exe, exe_missing, also_on })
         })
         .collect()
+}
+
+/// The program a line's `command="…"` runs: its first shell word, unquoted.
+/// Reads what [`authorized_line`] writes, and plain unquoted paths.
+fn forced_program(line: &str) -> Option<String> {
+    let rest = &line[line.find("command=\"")? + "command=\"".len()..];
+    // The option's value, its `\"` and `\\` escapes undone.
+    let mut cmd = String::new();
+    let mut chars = rest.chars();
+    loop {
+        match chars.next()? {
+            '\\' => cmd.push(chars.next()?),
+            '"' => break,
+            c => cmd.push(c),
+        }
+    }
+    // Its first word, as sh reads it.
+    let mut word = String::new();
+    let mut chars = cmd.trim_start().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    q => word.push(q),
+                }
+            },
+            '\\' => word.push(chars.next()?),
+            c if c.is_whitespace() => break,
+            c => word.push(c),
+        }
+    }
+    (!word.is_empty()).then_some(word)
 }
 
 fn write_authorized(path: &Path, before: &str, lines: &[&str]) -> Result<()> {
@@ -289,8 +374,47 @@ pub fn authorized_keys() -> PathBuf {
     crate::invite::authorized_keys_path()
 }
 
+/// The yeehaw a forced command should run: a path that survives upgrades.
 fn this_exe() -> Result<PathBuf> {
-    std::env::current_exe().context("couldn't find this yeehaw binary")
+    let exe = std::env::current_exe().context("couldn't find this yeehaw binary")?;
+    let home = dirs::home_dir().unwrap_or_default();
+    let brew = [PathBuf::from("/opt/homebrew/bin/yeehaw"), PathBuf::from("/usr/local/bin/yeehaw")];
+    Ok(stable_exe(&exe, &home, &brew))
+}
+
+/// `current_exe` can be a versioned path (a Homebrew Cellar, a cargo build)
+/// that an upgrade removes, and the forced command then fails silently. So,
+/// in order: `~/.local/bin/yeehaw` if it is or points to a yeehaw; for a
+/// Cellar build, its prefix's `bin/yeehaw` (else the first of `brew_bins`
+/// that exists); else `exe` itself.
+fn stable_exe(exe: &Path, home: &Path, brew_bins: &[PathBuf]) -> PathBuf {
+    let local = home.join(".local/bin/yeehaw");
+    if is_a_yeehaw(&local) {
+        return local;
+    }
+    let real = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    if let Some(prefix) = cellar_prefix(&real).or_else(|| cellar_prefix(exe)) {
+        let candidates = std::iter::once(prefix.join("bin/yeehaw")).chain(brew_bins.iter().cloned());
+        if let Some(bin) = candidates.into_iter().find(|b| is_a_yeehaw(b)) {
+            return bin;
+        }
+    }
+    exe.to_path_buf()
+}
+
+/// An executable file, or a link to one, named `yeehaw`.
+fn is_a_yeehaw(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(real) = p.canonicalize() else { return false };
+    real.file_name().is_some_and(|n| n == "yeehaw")
+        && std::fs::metadata(&real).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// `<prefix>` of `<prefix>/Cellar/<formula>/<version>/bin/yeehaw`.
+fn cellar_prefix(exe: &Path) -> Option<PathBuf> {
+    let parts: Vec<_> = exe.components().collect();
+    let at = parts.iter().rposition(|c| c.as_os_str() == "Cellar")?;
+    Some(parts[..at].iter().collect())
 }
 
 pub fn trust(key: &str, name: &str) -> Result<Trust> {
@@ -317,6 +441,12 @@ pub fn read_message(input: &mut impl Read) -> Result<String> {
 /// trust time) and stdin; the command the client asked for is never looked
 /// at. An empty message is a ping: it answers `ready` and queues nothing.
 pub fn receive(args: &[String], input: &mut impl Read) -> Result<String> {
+    receive_with(args, input, |from, text| Ok(cowpoke::say(from, text)?.line()))
+}
+
+/// [`receive`], handing an accepted message to `say` (which queues it and
+/// wakes the cowpoke).
+fn receive_with(args: &[String], input: &mut impl Read, say: impl FnOnce(&str, &str) -> Result<String>) -> Result<String> {
     let from = match args {
         [flag, who] if flag == "--from" => who,
         _ => bail!("usage: yeehaw cowpoke receive --from cowpoke@<name>  (the message on stdin)"),
@@ -328,7 +458,29 @@ pub fn receive(args: &[String], input: &mut impl Read) -> Result<String> {
         anyhow::ensure!(cowpoke::hired().is_some(), "no cowpoke hired on this barn");
         return Ok("ready".into());
     }
-    Ok(cowpoke::say(from, &text)?.line())
+    let waiting = queued_from(from);
+    if waiting >= MAX_QUEUED_PER_SENDER {
+        bail!(
+            "{waiting} of your messages are still waiting for this cowpoke (the most is {MAX_QUEUED_PER_SENDER}); try again once it has read some"
+        );
+    }
+    say(from, &text)
+}
+
+/// How many undelivered messages one sender may leave in the inbox. Another
+/// machine's cowpoke stuck in a loop shouldn't bury this one's owner.
+pub const MAX_QUEUED_PER_SENDER: usize = 20;
+
+/// Undelivered messages in the inbox from `from`, read from each envelope.
+fn queued_from(from: &str) -> usize {
+    let head = format!("<ranch-message from=\"{from}\"");
+    cowpoke::pending()
+        .iter()
+        .filter(|p| {
+            let mut first = [0u8; 160];
+            std::fs::File::open(p).and_then(|mut f| f.read(&mut first)).is_ok_and(|n| first[..n].starts_with(head.as_bytes()))
+        })
+        .count()
 }
 
 /// sshd gives a forced command a thin PATH and no locale. The cowpoke's
@@ -558,6 +710,14 @@ fn deliver_to(name: &str, text: &str) -> Result<String> {
             local_name()
         );
     }
+    // The shell sshd runs the forced command with found nothing to run: the
+    // yeehaw it names is gone, usually moved by an upgrade.
+    if out.status.code() == Some(127) {
+        bail!(
+            "{name} lets this cowpoke in but can't run its yeehaw ({}). On {name}, `yeehaw cowpoke trusted` shows the fix",
+            last_line(&stderr)
+        );
+    }
     if out.status.code() == Some(255) {
         bail!("couldn't reach {name} at {addr}: {}", last_line(&stderr));
     }
@@ -597,8 +757,11 @@ pub fn list_text() -> String {
         out.push_str("\nNo other cowpoke can send mail here yet.\n");
     } else {
         out.push_str("\nTrusted here (their mail arrives as from=\"cowpoke@<name>\"):\n");
-        for (name, fp) in &t {
-            out.push_str(&format!("- {name} ({fp})\n"));
+        for c in &t {
+            out.push_str(&format!("- {} ({})\n", c.name, c.fingerprint));
+            for w in c.warnings() {
+                out.push_str(&format!("  warning: {w}\n"));
+            }
         }
     }
     out
@@ -882,8 +1045,8 @@ mod tests {
         let now = std::fs::read_to_string(&f).unwrap();
         assert_eq!(now.lines().count(), 2, "{now}");
         assert!(now.starts_with(mine) && now.contains("yeehaw-cowpoke:porch") && !now.contains("yeehaw-cowpoke:saddlebag"));
-        assert_eq!(trusted_in(&f).iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["porch"]);
-        assert!(trusted_in(&f)[0].1.starts_with("SHA256:"));
+        assert_eq!(trusted_in(&f).iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["porch"]);
+        assert!(trusted_in(&f)[0].fingerprint.starts_with("SHA256:"));
 
         assert!(untrust_in(&f, "porch").unwrap());
         assert!(!untrust_in(&f, "porch").unwrap());
@@ -899,6 +1062,172 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), format!("{KEY} alex@example.com\n"));
         assert!(trust_in(&f, Path::new("/x/yeehaw"), "ssh-rsa AAAAB3Nza", "porch").is_err());
         assert!(trust_in(&f, Path::new("/x/yeehaw"), KEY2, "owner").is_err());
+    }
+
+    fn make_yeehaw(p: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn the_forced_command_runs_a_yeehaw_that_survives_upgrades() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let home = root.join("home/alex");
+        std::fs::create_dir_all(&home).unwrap();
+        let prefix = root.join("brew");
+        let cellar = prefix.join("Cellar/yeehaw/0.1.32/bin/yeehaw");
+        make_yeehaw(&cellar);
+        let none: [PathBuf; 0] = [];
+
+        // A cargo build, with nothing else installed: itself.
+        let build = root.join("src/yeehaw/target/release/yeehaw");
+        make_yeehaw(&build);
+        assert_eq!(stable_exe(&build, &home, &none), build);
+        // A Cellar build whose prefix has no bin/yeehaw: the fallbacks, else itself.
+        assert_eq!(stable_exe(&cellar, &home, &none), cellar);
+        let other_bin = root.join("usr-local/bin/yeehaw");
+        std::os::unix::fs::symlink(&cellar, {
+            std::fs::create_dir_all(other_bin.parent().unwrap()).unwrap();
+            &other_bin
+        })
+        .unwrap();
+        assert_eq!(stable_exe(&cellar, &home, &[root.join("nope/bin/yeehaw"), other_bin.clone()]), other_bin);
+        // The prefix's own bin/yeehaw link comes first.
+        let brew_bin = prefix.join("bin/yeehaw");
+        std::fs::create_dir_all(brew_bin.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("../Cellar/yeehaw/0.1.32/bin/yeehaw", &brew_bin).unwrap();
+        assert_eq!(stable_exe(&cellar, &home, &[other_bin.clone()]), brew_bin);
+        // Run through the link, current_exe may already be the link: same answer.
+        assert_eq!(stable_exe(&brew_bin, &home, &none), brew_bin);
+
+        // ~/.local/bin/yeehaw that isn't a yeehaw (a link to something else,
+        // or not executable) doesn't count.
+        let local = home.join(".local/bin/yeehaw");
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        let other = root.join("other-tool");
+        make_yeehaw(&other);
+        std::os::unix::fs::symlink(&other, &local).unwrap();
+        assert_eq!(stable_exe(&cellar, &home, &none), brew_bin);
+        std::fs::remove_file(&local).unwrap();
+        std::fs::write(&local, "not executable").unwrap();
+        assert_eq!(stable_exe(&build, &home, &none), build);
+        // A real one, as a file or a link, wins over everything.
+        std::fs::remove_file(&local).unwrap();
+        make_yeehaw(&local);
+        assert_eq!(stable_exe(&cellar, &home, &none), local);
+        assert_eq!(stable_exe(&build, &home, &none), local);
+        std::fs::remove_file(&local).unwrap();
+        std::os::unix::fs::symlink(&cellar, &local).unwrap();
+        assert_eq!(stable_exe(&build, &home, &none), local);
+
+        assert_eq!(cellar_prefix(Path::new("/opt/homebrew/Cellar/yeehaw/0.1.32/bin/yeehaw")), Some(PathBuf::from("/opt/homebrew")));
+        assert_eq!(cellar_prefix(Path::new("/home/alex/.cargo/bin/yeehaw")), None);
+    }
+
+    #[test]
+    fn the_forced_program_reads_back_from_any_line_we_write() {
+        for exe in ["/home/alex/.local/bin/yeehaw", "/Apps/my \"yee\" haw/yeehaw", "/opt/it's here/yeehaw", "/x/back\\slash/$HOME/yeehaw"] {
+            let line = authorized_line(Path::new(exe), KEY, "porch");
+            assert_eq!(forced_program(&line).as_deref(), Some(exe), "{line}");
+        }
+        assert_eq!(forced_program(&format!("command=\"/usr/bin/yeehaw cowpoke receive --from cowpoke@porch\" {KEY}")).as_deref(), Some("/usr/bin/yeehaw"));
+        assert_eq!(forced_program(&format!("{KEY} alex@example.com")), None);
+    }
+
+    #[test]
+    fn trusted_flags_a_yeehaw_that_is_gone() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("authorized_keys");
+        let here = d.path().join("bin/yeehaw");
+        make_yeehaw(&here);
+        let gone = d.path().join("Cellar/yeehaw/0.1.31/bin/yeehaw");
+        trust_in(&f, &here, KEY, "porch").unwrap();
+        trust_in(&f, &gone, KEY2, "saddlebag").unwrap();
+        let t = trusted_in(&f);
+        assert!(t[0].warnings().is_empty(), "{:?}", t[0]);
+        assert!(t[1].exe_missing);
+        let w = t[1].warnings().join(" ");
+        assert!(w.contains("no longer exists") && w.contains(&gone.display().to_string()) && w.contains("yeehaw cowpoke pair saddlebag"), "{w}");
+        // Trusting again from a yeehaw that exists fixes it.
+        assert_eq!(trust_in(&f, &here, KEY2, "saddlebag").unwrap(), Trust::Replaced);
+        assert!(trusted_in(&f).iter().all(|c| c.warnings().is_empty()));
+    }
+
+    #[test]
+    fn trusted_says_which_line_sshd_uses_when_a_key_is_on_two() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("authorized_keys");
+        let exe = d.path().join("yeehaw");
+        make_yeehaw(&exe);
+        trust_in(&f, &exe, KEY, "porch").unwrap();
+        let cowpoke_line = std::fs::read_to_string(&f).unwrap();
+        let by_hand = format!("{KEY} alex@example.com\n");
+
+        // Added by hand after it: the cowpoke line comes first and wins.
+        std::fs::write(&f, format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwner alex@example.com\n{cowpoke_line}{by_hand}")).unwrap();
+        let t = trusted_in(&f);
+        assert_eq!((t[0].line, t[0].also_on), (2, Some(3)));
+        let w = t[0].warnings().join(" ");
+        assert!(w.contains("also on line 3") && w.contains("whichever line comes first: line 2, the cowpoke line"), "{w}");
+
+        // Added by hand before it: the unrestricted line wins.
+        std::fs::write(&f, format!("{by_hand}{cowpoke_line}")).unwrap();
+        let w = trusted_in(&f)[0].warnings().join(" ");
+        assert!(w.contains("also on line 1") && w.contains("line 1, the other line, so this key gets past the forced command"), "{w}");
+
+        // A commented-out copy isn't a line sshd reads.
+        std::fs::write(&f, format!("# {by_hand}{cowpoke_line}")).unwrap();
+        assert!(trusted_in(&f)[0].warnings().is_empty());
+    }
+
+    #[test]
+    fn one_sender_may_leave_at_most_twenty_messages_waiting() {
+        crate::testing::with_temp_ranch(|_| {
+            let mut cfg = config::load_config();
+            cfg.cowpoke = Some(crate::types::CowpokeConfig { name: "Dusty".into(), harness: Default::default() });
+            config::save_config(&cfg).unwrap();
+            let inbox = cowpoke::inbox_dir();
+            std::fs::create_dir_all(&inbox).unwrap();
+            let put = |i: usize, from: &str| {
+                std::fs::write(inbox.join(format!("{i:024}-1.msg")), cowpoke::envelope(from, "2026-01-01 09:00", "hi")).unwrap();
+            };
+            for i in 0..MAX_QUEUED_PER_SENDER {
+                put(i, "cowpoke@porch");
+            }
+            // Others' mail doesn't count against porch, nor porch's against them;
+            // a name that only starts the same is someone else.
+            put(100, "alex");
+            put(101, "cowpoke@porch-2");
+            assert_eq!(queued_from("cowpoke@porch"), 20);
+            assert_eq!(queued_from("cowpoke@porch-2"), 1);
+
+            let args = |w: &str| vec!["--from".to_string(), w.to_string()];
+            // Queues without waking anything: no tmux from a unit test.
+            let n = std::cell::Cell::new(200);
+            let receive = |a: &[String], text: &str| {
+                receive_with(a, &mut text.as_bytes(), |from, text| {
+                    n.set(n.get() + 1);
+                    put(n.get(), from);
+                    let _ = text;
+                    Ok("queued".into())
+                })
+            };
+            let err = receive(&args("cowpoke@porch"), "one more").unwrap_err().to_string();
+            assert!(err.contains("20 of your messages are still waiting"), "{err}");
+            assert_eq!(cowpoke::pending().len(), 22, "nothing queued");
+            // A ping still answers; another sender still gets through to the queue.
+            assert_eq!(receive(&args("cowpoke@porch"), "").unwrap(), "ready");
+            assert_eq!(receive(&args("cowpoke@saddlebag"), "howdy").unwrap(), "queued");
+            assert_eq!(queued_from("cowpoke@saddlebag"), 1);
+
+            // Once one is read, porch can send again.
+            std::fs::remove_file(inbox.join(format!("{:024}-1.msg", 0))).unwrap();
+            assert_eq!(receive(&args("cowpoke@porch"), "one more").unwrap(), "queued");
+            assert_eq!(queued_from("cowpoke@porch"), 20);
+        });
     }
 
     #[test]
