@@ -260,7 +260,7 @@ fn scope(s: &Session) -> String {
 pub fn list_text() -> String {
     let sessions = list();
     if sessions.is_empty() {
-        return "No Claude sessions on this barn besides you.".into();
+        return "No agent sessions on this barn besides you.".into();
     }
     let logs = pane_logs(&read_events());
     let mut out = Vec::new();
