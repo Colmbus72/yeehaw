@@ -439,7 +439,7 @@ pub fn deliver() -> Result<Delivery> {
 }
 
 /// The pane's screen with its colours, so dim placeholder text can be told apart.
-fn capture_screen(pane: &str) -> Option<String> {
+pub(crate) fn capture_screen(pane: &str) -> Option<String> {
     let out = Command::new("tmux").args(["capture-pane", "-p", "-e", "-t", pane]).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -507,7 +507,7 @@ fn strip_sgr(line: &str, keep_dim: bool) -> String {
 /// Whether the message went in: the box emptied. Where no box can be read
 /// (a Claude that draws it differently), the hook's signal moving on is the
 /// best there is.
-fn submitted(pane: &str, before: u64) -> bool {
+pub(crate) fn submitted(pane: &str, before: u64) -> bool {
     for _ in 0..20 {
         match capture_screen(pane).and_then(|s| typed_in_box(&s)) {
             Some(typed) => {
@@ -549,7 +549,7 @@ pub fn deliver_later() -> Result<()> {
 /// Type a message into a pane and submit it. A bracketed paste keeps a
 /// multi-line message in one prompt; a raw command (`/compact`) is typed
 /// literally so Claude reads it as a command.
-fn type_into(pane: &str, body: &str, raw: bool) -> Result<()> {
+pub(crate) fn type_into(pane: &str, body: &str, raw: bool) -> Result<()> {
     let run = |args: &[&str]| -> Result<()> {
         let out = Command::new("tmux").args(args).output().context("tmux failed")?;
         anyhow::ensure!(out.status.success(), "tmux {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());

@@ -24,6 +24,7 @@ mod ranch_watch;
 mod ranchhand_k8s;
 mod ranchhand_terraform;
 mod remote_grid;
+mod sessions;
 mod signals;
 mod ssh;
 mod store;
@@ -276,6 +277,11 @@ fn handle_subcommands(args: &[String]) -> bool {
         }
         Some("cowpoke") => {
             handle_cowpoke_subcommand(args);
+            true
+        }
+        // Plumbing for the hooks of sessions a cowpoke opened; not in --help.
+        Some("session") => {
+            sessions::handle_subcommand(args);
             true
         }
         Some("ranch") => {

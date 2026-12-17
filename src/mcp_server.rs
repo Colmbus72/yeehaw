@@ -474,6 +474,46 @@ struct ReadTrailStepLogParams {
     step: usize,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct StartSessionParams {
+    /// Project to open the session in (its folder on this barn)
+    project: String,
+    /// The session's first prompt: the whole task, self-contained
+    prompt: String,
+    /// Window name, short and specific (e.g. "porch-tests"). Default: <project>-claude
+    name: Option<String>,
+    /// Only "claude" for now
+    harness: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ReadSessionParams {
+    /// Session id from list_sessions, e.g. "%12"
+    id: String,
+    /// How many recent turns to show (default 3)
+    turns: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SendToSessionParams {
+    /// Session id from list_sessions, e.g. "%12"
+    id: String,
+    /// Text to submit at its prompt
+    text: String,
+    /// Set true ONLY when your owner explicitly asked you to type into this session. Needed for sessions a cowpoke didn't open.
+    owner_asked: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct StopSessionParams {
+    /// Session id from list_sessions, e.g. "%12"
+    id: String,
+    /// Close its window instead of only interrupting the turn
+    close: Option<bool>,
+    /// Set true ONLY when your owner explicitly asked you to stop this session. Needed for sessions a cowpoke didn't open.
+    owner_asked: Option<bool>,
+}
+
 // ============================================================================
 // MCP Server
 // ============================================================================
@@ -1760,6 +1800,53 @@ impl YeehawServer {
                 "Step log not found: step {} in {}/{}/{}",
                 p.step, p.livestock, p.trail, p.run_timestamp
             )),
+        }
+    }
+
+    // === Session Tools (see sessions.rs) ===
+
+    #[tool(description = "List the Claude sessions on this barn (windows in the yeehaw tmux session, not yours): id, window name, project@barn, status (working / waiting / needs you / error / unknown) with time since its last report, who opened it, and its folder")]
+    async fn list_sessions(&self) -> Result<CallToolResult, McpError> {
+        ok_text(&crate::sessions::list_text())
+    }
+
+    #[tool(description = "Open a visible Claude session in a project's folder on this barn and give it a task, so long work (a build, a feature, an investigation) runs there and you stay free. The prompt goes in once Claude is ready. You get a message when it finishes its turn or hits a permission prompt; check on it with read_session, steer it with send_to_session. Returns its id")]
+    async fn start_session(&self, params: Parameters<StartSessionParams>) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        match crate::sessions::start(&p.project, &p.prompt, p.name.as_deref(), p.harness.as_deref()) {
+            Ok(s) => ok_text(&format!(
+                "Started {} ({}) in {}. Its prompt goes in when Claude is ready; you'll get a message when it finishes or needs something.",
+                s.pane, s.name, s.project
+            )),
+            Err(e) => err_text(&format!("Couldn't start a session: {e}")),
+        }
+    }
+
+    #[tool(description = "What a session has been doing, from its conversation: status, recent messages and replies, tool calls as one-liners, and any open question or permission prompt. Compact; newest kept")]
+    async fn read_session(&self, params: Parameters<ReadSessionParams>) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        match crate::sessions::read(&p.id, p.turns) {
+            Ok(text) => ok_text(&text),
+            Err(e) => err_text(&e.to_string()),
+        }
+    }
+
+    #[tool(description = "Submit text at a session's prompt, only when it's waiting (never mid-turn, over a draft, or into a permission prompt). Sessions you opened queue it until their turn ends; others say to try later. Sessions you didn't open need owner_asked, which you set only when your owner explicitly asked")]
+    async fn send_to_session(&self, params: Parameters<SendToSessionParams>) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        match crate::sessions::send(&p.id, &p.text, p.owner_asked.unwrap_or(false)) {
+            Ok(crate::sessions::Sent::NotNow(why)) => err_text(&format!("Not delivered: {why}. Try again later.")),
+            Ok(sent) => ok_text(&sent.describe()),
+            Err(e) => err_text(&e.to_string()),
+        }
+    }
+
+    #[tool(description = "Interrupt a session's turn (Escape), or with close, close its window. Sessions you didn't open need owner_asked, which you set only when your owner explicitly asked")]
+    async fn stop_session(&self, params: Parameters<StopSessionParams>) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        match crate::sessions::stop(&p.id, p.close.unwrap_or(false), p.owner_asked.unwrap_or(false)) {
+            Ok(text) => ok_text(&text),
+            Err(e) => err_text(&e.to_string()),
         }
     }
 }
