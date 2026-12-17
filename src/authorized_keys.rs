@@ -26,23 +26,10 @@ pub fn forced_command(exe: &Path, args: &str) -> Result<String> {
     Ok(format!("command=\"{}\"", command.replace('"', "\\\"")))
 }
 
-/// The forced command of an `authorized_keys` line, unescaped as sshd does,
-/// and the rest of the line after its closing quote.
+/// The forced command of an `authorized_keys` line that starts with it,
+/// unescaped as sshd does, and the rest of the line after its closing quote.
 pub fn read_forced_command(line: &str) -> Option<(String, &str)> {
-    let rest = line.strip_prefix("command=\"")?;
-    let mut cmd = String::new();
-    let mut chars = rest.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        match c {
-            '\\' if chars.peek().is_some_and(|&(_, n)| n == '"') => {
-                chars.next();
-                cmd.push('"');
-            }
-            '"' => return Some((cmd, &rest[i + 1..])),
-            c => cmd.push(c),
-        }
-    }
-    None
+    read_forced_command_value(line.strip_prefix("command=")?)
 }
 
 /// The first word of a shell command, as sh reads it: enough for the
@@ -64,6 +51,168 @@ pub fn first_word(cmd: &str) -> Option<String> {
         }
     }
     (!word.is_empty()).then_some(word)
+}
+
+/// One `authorized_keys` line split the way sshd splits it: leading spaces
+/// and tabs skipped, then options (when the line doesn't start with a key
+/// type) up to the first space or tab outside double quotes, then the key
+/// type, the base64 key, and the comment (the rest, trimmed).
+#[derive(Debug, PartialEq, Eq)]
+pub struct KeyLine<'a> {
+    pub options: Vec<KeyOption>,
+    pub kind: &'a str,
+    pub blob: &'a str,
+    pub comment: &'a str,
+}
+
+/// An option, its name lowercased (sshd compares them without case) and a
+/// quoted value unescaped as sshd does (only `\"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyOption {
+    pub name: String,
+    pub value: Option<String>,
+}
+
+fn is_blank(c: char) -> bool {
+    c == ' ' || c == '\t'
+}
+
+fn looks_like_key_type(word: &str) -> bool {
+    word.starts_with("ssh-") || word.starts_with("ecdsa-") || word.starts_with("sk-")
+}
+
+/// `None` for a blank line, a comment, or one sshd couldn't read a key from.
+pub fn tokenize(line: &str) -> Option<KeyLine<'_>> {
+    let line = line.trim_start_matches(is_blank).trim_end_matches(['\r', '\n']);
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let first = line.split(is_blank).next()?;
+    let (options, rest) = if looks_like_key_type(first) {
+        (Vec::new(), line)
+    } else {
+        // sshkey_advance_past_options: a `\"` is skipped whole, a `"` toggles quoting.
+        let bytes = line.as_bytes();
+        let (mut i, mut quoted) = (0, false);
+        while i < bytes.len() && (quoted || (bytes[i] != b' ' && bytes[i] != b'\t')) {
+            if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'"') {
+                i += 1;
+            } else if bytes[i] == b'"' {
+                quoted = !quoted;
+            }
+            i += 1;
+        }
+        if quoted {
+            return None;
+        }
+        (parse_options(&line[..i])?, line[i..].trim_start_matches(is_blank))
+    };
+    let mut parts = rest.splitn(2, is_blank);
+    let kind = parts.next()?;
+    let rest = parts.next()?.trim_start_matches(is_blank);
+    let mut parts = rest.splitn(2, is_blank);
+    let blob = parts.next()?;
+    let comment = parts.next().unwrap_or("").trim_matches(is_blank);
+    (looks_like_key_type(kind) && !blob.is_empty()).then_some(KeyLine { options, kind, blob, comment })
+}
+
+/// `a,b="x,y",c` into its options; commas inside quotes don't split.
+fn parse_options(text: &str) -> Option<Vec<KeyOption>> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let name_end = rest.find(['=', ',']).unwrap_or(rest.len());
+        let name = rest[..name_end].to_ascii_lowercase();
+        if name.is_empty() {
+            return None;
+        }
+        rest = &rest[name_end..];
+        let value = if let Some(v) = rest.strip_prefix('=') {
+            let (value, after) = read_forced_command_value(v)?;
+            rest = after;
+            Some(value)
+        } else {
+            None
+        };
+        out.push(KeyOption { name, value });
+        match rest.strip_prefix(',') {
+            Some(r) => rest = r,
+            None if rest.is_empty() => {}
+            None => return None,
+        }
+    }
+    Some(out)
+}
+
+/// A quoted option value as sshd's `opt_dequote` reads it, and what follows.
+fn read_forced_command_value(v: &str) -> Option<(String, &str)> {
+    let rest = v.strip_prefix('"')?;
+    let mut value = String::new();
+    let mut chars = rest.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' if chars.peek().is_some_and(|&(_, n)| n == '"') => {
+                chars.next();
+                value.push('"');
+            }
+            '"' => return Some((value, &rest[i + 1..])),
+            c => value.push(c),
+        }
+    }
+    None
+}
+
+/// A shell command split into words, or `None` if it is anything but plain
+/// words: quoting (`'…'`, `"…"`, `\`) is understood; anything the shell would
+/// expand or treat as syntax outside quotes (`;`, `|`, `$`, globs, …) makes it
+/// not plain.
+pub fn shell_words(cmd: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => {
+                if let Some(w) = word.take() {
+                    words.push(w);
+                }
+            }
+            '\'' => {
+                let w = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        q => w.push(q),
+                    }
+                }
+            }
+            '"' => {
+                let w = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => match chars.next()? {
+                            e @ ('"' | '\\' | '$' | '`') => w.push(e),
+                            e => {
+                                w.push('\\');
+                                w.push(e);
+                            }
+                        },
+                        '$' | '`' => return None,
+                        q => w.push(q),
+                    }
+                }
+            }
+            '\\' => word.get_or_insert_with(String::new).push(chars.next()?),
+            ';' | '&' | '|' | '<' | '>' | '(' | ')' | '$' | '`' | '*' | '?' | '[' | ']' | '{' | '}' | '\n' | '\r' => return None,
+            '#' | '~' if word.is_none() => return None,
+            c => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    if let Some(w) = word {
+        words.push(w);
+    }
+    Some(words)
 }
 
 /// The file's text. Only a missing file reads as empty: one that can't be
@@ -235,6 +384,32 @@ mod tests {
         // Ordinary paths come out as they always have.
         assert_eq!(forced_command(Path::new("/Users/x/.local/bin/yeehaw"), "gate").unwrap(), "command=\"'/Users/x/.local/bin/yeehaw' gate\"");
         assert!(forced_command(Path::new("/x/line\nbreak/yeehaw"), "gate").is_err());
+    }
+
+    #[test]
+    fn lines_split_the_way_sshd_splits_them() {
+        let t = tokenize(" \t command=\"a \\\"b\\\", c\",RESTRICT  ssh-ed25519\tAAAAkey  a comment  ").unwrap();
+        assert_eq!(t.options, [
+            KeyOption { name: "command".into(), value: Some("a \"b\", c".into()) },
+            KeyOption { name: "restrict".into(), value: None },
+        ]);
+        assert_eq!((t.kind, t.blob, t.comment), ("ssh-ed25519", "AAAAkey", "a comment"));
+        let t = tokenize("ssh-ed25519 AAAAkey").unwrap();
+        assert!(t.options.is_empty() && t.comment.is_empty());
+        for none in ["", "   ", "# ssh-ed25519 AAAAkey", "command=\"unterminated ssh-ed25519 AAAAkey", "restrict", "restrict ssh-ed25519"] {
+            assert_eq!(tokenize(none), None, "{none:?}");
+        }
+    }
+
+    #[test]
+    fn only_plain_words_split() {
+        let w = |s: &str| shell_words(s).map(|v| v.join("|"));
+        assert_eq!(w("'/a b/it'\\''s/yeehaw'  cowpoke receive").as_deref(), Some("/a b/it's/yeehaw|cowpoke|receive"));
+        assert_eq!(w("\"/a \\\"b\\\"/yeehaw\" x").as_deref(), Some("/a \"b\"/yeehaw|x"));
+        assert_eq!(w("a\\ b c").as_deref(), Some("a b|c"));
+        for not_plain in ["a; id", "a | b", "a && b", "$(id)", "`id`", "\"$HOME\"", "a > f", "*", "~/x", "#x", "'open", "a\nb"] {
+            assert_eq!(shell_words(not_plain), None, "{not_plain:?}");
+        }
     }
 
     #[test]

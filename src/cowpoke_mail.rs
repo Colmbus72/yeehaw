@@ -177,18 +177,82 @@ pub fn authorized_line(exe: &Path, key: &str, name: &str) -> Result<String> {
     Ok(format!("{command},restrict {key} {COMMENT_PREFIX}{name}"))
 }
 
-/// A line this module wrote, as `(name, key)`. Only a line in exactly the
-/// form [`authorized_line`] writes counts: one of the owner's whose comment
-/// happens to read `yeehaw-cowpoke:<name>` is theirs, never ours to rewrite.
-fn ours(line: &str) -> Option<(&str, String)> {
-    let (cmd, rest) = authorized_keys::read_forced_command(line)?;
-    let fields: Vec<&str> = rest.strip_prefix(",restrict ")?.split(' ').collect();
-    let [kind, blob, comment] = fields.as_slice() else { return None };
-    let name = comment.strip_prefix(COMMENT_PREFIX)?;
-    valid_name(name).ok()?;
-    let key = format!("{kind} {blob}");
-    let exe = authorized_keys::first_word(&cmd)?;
-    (authorized_line(Path::new(&exe), &key, name).ok()? == line).then_some((name, key))
+/// What a line of `authorized_keys` is to cowpoke mail.
+#[derive(Debug, PartialEq, Eq)]
+enum KeyLineKind {
+    /// A line Yeehaw manages: `restrict` and a forced `cowpoke receive` for
+    /// `name`, commented `yeehaw-cowpoke:<name>`. Read the way sshd reads it,
+    /// so spacing, option order and option case don't matter.
+    Ours { name: String, key: String },
+    /// Carries a `cowpoke receive` forced command, but not in the form above
+    /// (other options, another command, a comment that disagrees). Yeehaw
+    /// can't tell what it allows, so it refuses to touch it or anything it
+    /// may stand for, rather than skipping it.
+    Suspect { names: Vec<String>, blob: String, why: String },
+    /// Someone else's line, or no key line at all.
+    Other,
+}
+
+fn classify(line: &str) -> KeyLineKind {
+    let Some(t) = authorized_keys::tokenize(line) else { return KeyLineKind::Other };
+    let command = t.options.iter().find(|o| o.name == "command").and_then(|o| o.value.clone());
+    // Broad on purpose: any spacing or quoting of `cowpoke receive` counts, so
+    // a hand-edited line is caught rather than taken for someone else's.
+    let Some(command) = command.filter(|c| c.contains("cowpoke") && c.contains("receive")) else { return KeyLineKind::Other };
+    let comment_name = t.comment.strip_prefix(COMMENT_PREFIX).map(str::to_string);
+    let words = authorized_keys::shell_words(&command);
+    let from_name = words.as_ref().and_then(|w| {
+        let at = w.iter().position(|x| x == "--from")?;
+        w.get(at + 1)?.strip_prefix("cowpoke@").map(str::to_string)
+    });
+    let mut names: Vec<String> = [comment_name.clone(), from_name.clone()].into_iter().flatten().collect();
+    names.dedup();
+    let suspect = |why: String| KeyLineKind::Suspect { names: names.clone(), blob: t.blob.to_string(), why };
+
+    let mut opts: Vec<&str> = t.options.iter().map(|o| o.name.as_str()).collect();
+    opts.sort_unstable();
+    if opts != ["command", "restrict"] || t.options.iter().any(|o| o.name == "restrict" && o.value.is_some()) {
+        let list: Vec<String> = t.options.iter().map(|o| o.name.clone()).collect();
+        return suspect(format!("its options are {}, not just command and restrict", list.join(",")));
+    }
+    let Some(name) = comment_name.filter(|n| valid_name(n).is_ok()) else {
+        return suspect(format!("its comment is {:?}, not {COMMENT_PREFIX}<name>", t.comment));
+    };
+    let Some(words) = words else { return suspect(format!("its command isn't plain words: {command}")) };
+    let want = ["cowpoke", "receive", "--from", &sender(&name)];
+    if words.len() != 5 || !words[0].starts_with('/') || words[1..] != want {
+        return suspect(format!("its command is `{command}`, not `<yeehaw> cowpoke receive --from {}`", sender(&name)));
+    }
+    let key = format!("{} {}", t.kind, t.blob);
+    if t.kind != "ssh-ed25519" || parse_key(&key).is_err() {
+        return suspect(format!("its key isn't an ed25519 key: {}", t.kind));
+    }
+    KeyLineKind::Ours { name, key }
+}
+
+/// A line Yeehaw manages, as `(name, key)`.
+fn ours(line: &str) -> Option<(String, String)> {
+    match classify(line) {
+        KeyLineKind::Ours { name, key } => Some((name, key)),
+        _ => None,
+    }
+}
+
+/// Refuses when a suspect line could stand for `name` or the key `blob`.
+fn refuse_suspects(path: &Path, text: &str, name: &str, blob: Option<&str>) -> Result<()> {
+    for (i, l) in text.lines().enumerate() {
+        if let KeyLineKind::Suspect { names, blob: b, why } = classify(l) {
+            if names.iter().any(|n| n == name) || blob == Some(b.as_str()) {
+                bail!(
+                    "line {} of {} looks like a cowpoke mail line for {} but isn't in the form Yeehaw writes: {why}. Yeehaw won't guess what it allows; fix or remove it by hand, then try again",
+                    i + 1,
+                    path.display(),
+                    if names.is_empty() { "this key".to_string() } else { names.join("/") }
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A line sshd reads: not blank, not a comment.
@@ -230,6 +294,7 @@ pub fn trust_in(path: &Path, exe: &Path, key: &str, name: &str) -> Result<Trust>
     let line = authorized_line(exe, &key, name)?;
     let _lock = authorized_keys::Lock::take(path)?;
     let existing = authorized_keys::read(path)?;
+    refuse_suspects(path, &existing, name, Some(&blob))?;
     if let Some(n) = existing.lines().position(|l| is_live(l) && has_key(l, &blob) && ours(l).is_none()) {
         bail!(
             "that key is already on line {} of {}, which isn't a cowpoke's line; remove it first if this key should only reach the cowpoke",
@@ -257,6 +322,7 @@ pub fn trust_in(path: &Path, exe: &Path, key: &str, name: &str) -> Result<Trust>
 pub fn untrust_in(path: &Path, name: &str) -> Result<bool> {
     let _lock = authorized_keys::Lock::take(path)?;
     let existing = authorized_keys::read(path)?;
+    refuse_suspects(path, &existing, name, None)?;
     let kept: Vec<&str> = existing.lines().filter(|l| !ours(l).is_some_and(|(n, _)| n == name)).collect();
     if kept.len() == existing.lines().count() {
         return Ok(false);
@@ -279,12 +345,20 @@ pub struct Trusted {
     pub exe_missing: bool,
     /// The first other, non-cowpoke line with the same key (added by hand).
     pub also_on: Option<usize>,
+    /// Looks like a cowpoke line but isn't in the form Yeehaw writes: why.
+    pub not_ours: Option<String>,
 }
 
 impl Trusted {
     /// What the owner should know about this line, one sentence each.
     pub fn warnings(&self) -> Vec<String> {
         let mut w = Vec::new();
+        if let Some(why) = &self.not_ours {
+            w.push(format!(
+                "line {} has a cowpoke receive command but isn't in the form Yeehaw writes: {why}. Yeehaw won't change it or trust/untrust {} until it's fixed or removed by hand.",
+                self.line, self.name
+            ));
+        }
         if self.exe_missing {
             w.push(format!(
                 "its forced command runs {}, which no longer exists, so its mail fails. Fix: run `yeehaw cowpoke pair {}` again, or `yeehaw cowpoke trust <its key> --as {}` here.",
@@ -315,7 +389,15 @@ pub fn trusted_in(path: &Path) -> Result<Vec<Trusted>> {
         .iter()
         .enumerate()
         .filter_map(|(i, l)| {
-            let (name, key) = ours(l)?;
+            let (name, key) = match classify(l) {
+                KeyLineKind::Ours { name, key } => (name, key),
+                KeyLineKind::Suspect { names, blob, why } => {
+                    let fingerprint = crate::invite::fingerprint(&format!("ssh-ed25519 {blob}")).map(|f| format!("SHA256:{f}")).unwrap_or_else(|_| "?".into());
+                    let name = if names.is_empty() { "?".into() } else { names.join("/") };
+                    return Some(Trusted { name, fingerprint, line: i + 1, exe: None, exe_missing: false, also_on: None, not_ours: Some(why) });
+                }
+                KeyLineKind::Other => return None,
+            };
             let fingerprint = crate::invite::fingerprint(&key).map(|f| format!("SHA256:{f}")).unwrap_or_else(|_| "?".into());
             let exe = forced_program(l);
             let exe_missing = exe.as_deref().is_some_and(|e| !Path::new(e).exists());
@@ -325,7 +407,7 @@ pub fn trusted_in(path: &Path) -> Result<Vec<Trusted>> {
                 .enumerate()
                 .find(|(j, o)| *j != i && is_live(o) && has_key(o, blob) && ours(o).is_none())
                 .map(|(j, _)| j + 1);
-            Some(Trusted { name: name.to_string(), fingerprint, line: i + 1, exe, exe_missing, also_on })
+            Some(Trusted { name, fingerprint, line: i + 1, exe, exe_missing, also_on, not_ours: None })
         })
         .collect())
 }
@@ -597,14 +679,20 @@ pub fn remove_neighbor(name: &str) -> Result<bool> {
 /// nothing else, its own `known_hosts` (a new host is remembered, a changed
 /// one refused), and no user or system ssh config, so the owner's
 /// `IdentityFile`s are never offered on the cowpoke's behalf.
-pub fn ssh_args(key: &Path, known_hosts: &Path, addr: &Address) -> Vec<String> {
+///
+/// Host keys: `verified` (the cowpoke's `known_hosts` already holds this
+/// host, seeded by `pair` or remembered from an earlier connection) means
+/// `StrictHostKeyChecking=yes`, only that key. Otherwise, with nothing
+/// verified to go on, `accept-new`: the key seen on first contact is taken,
+/// and only it after.
+pub fn ssh_args(key: &Path, known_hosts: &Path, addr: &Address, verified: bool) -> Vec<String> {
     let mut args: Vec<String> = vec!["-F".into(), "/dev/null".into(), "-T".into(), "-i".into(), key.display().to_string()];
     for opt in [
         "IdentitiesOnly=yes".to_string(),
         "BatchMode=yes".into(),
         "ConnectTimeout=10".into(),
         format!("UserKnownHostsFile={}", known_hosts.display()),
-        "StrictHostKeyChecking=accept-new".into(),
+        format!("StrictHostKeyChecking={}", if verified { "yes" } else { "accept-new" }),
         "LogLevel=ERROR".into(),
     ] {
         args.push("-o".into());
@@ -648,7 +736,7 @@ fn deliver_to(name: &str, text: &str) -> Result<String> {
     let addr = neighbor(name).ok_or_else(|| anyhow!("no neighbor called {name}: yeehaw cowpoke pair {name} <user@host[:port]>"))?;
     let public = ensure_key()?;
     let mut child = Command::new("ssh")
-        .args(ssh_args(&key_path(), &known_hosts_path(), &addr))
+        .args(ssh_args(&key_path(), &known_hosts_path(), &addr, knows_host(&known_hosts_path(), &addr)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -838,8 +926,8 @@ fn host_key_refused(stderr: &str) -> bool {
 /// from their config), and the host keys their `known_hosts` holds for it.
 /// The cowpoke's ssh reads no config, so it has to be given the real host,
 /// and its `known_hosts` the key the owner's ssh just verified.
-fn owner_view(addr: &Address, identity: Option<&str>) -> (Address, Vec<String>) {
-    let Ok(out) = owner_ssh_command(addr, identity, &["-G"]).output() else { return (addr.clone(), Vec::new()) };
+fn owner_view(addr: &Address, identity: Option<&str>) -> (Address, HostKeys) {
+    let Ok(out) = owner_ssh_command(addr, identity, &["-G"]).output() else { return (addr.clone(), HostKeys::default()) };
     let text = String::from_utf8_lossy(&out.stdout);
     let opt = |k: &str| -> Option<String> {
         text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix(' ').map(|v| v.trim().to_string())).filter(|v| !v.is_empty() && v != "none")
@@ -848,7 +936,9 @@ fn owner_view(addr: &Address, identity: Option<&str>) -> (Address, Vec<String>) 
         (Some(h), port) if out.status.success() => Address::checked(opt("user").or(addr.user.clone()), &h, port).unwrap_or_else(|_| addr.clone()),
         _ => addr.clone(),
     };
-    let lookup = Address { user: None, host: opt("hostkeyalias").unwrap_or_else(|| resolved.host.clone()), port: resolved.port }.known_hosts_name();
+    // ssh looks a HostKeyAlias up as written, with no port; else `host` or
+    // `[host]:port`.
+    let lookup = opt("hostkeyalias").unwrap_or_else(|| resolved.known_hosts_name());
     let home = dirs::home_dir().unwrap_or_default();
     let files: Vec<PathBuf> = [opt("userknownhostsfile"), opt("globalknownhostsfile")]
         .into_iter()
@@ -859,36 +949,75 @@ fn owner_view(addr: &Address, identity: Option<&str>) -> (Address, Vec<String>) 
             None => PathBuf::from(f),
         })
         .collect();
-    let mut keys: Vec<String> = Vec::new();
+    let mut found = HostKeys::default();
     for f in files.iter().filter(|f| f.is_file()) {
-        let Ok(found) = Command::new("ssh-keygen").arg("-F").arg(&lookup).arg("-f").arg(f).stderr(Stdio::null()).output() else { continue };
-        for l in String::from_utf8_lossy(&found.stdout).lines() {
-            // `# Host … found`, and @cert-authority / @revoked lines, aren't keys.
-            if l.starts_with('#') || l.starts_with('@') {
-                continue;
-            }
-            if let [_, kind, blob, ..] = l.split_whitespace().collect::<Vec<_>>()[..] {
+        if let Ok(out) = Command::new("ssh-keygen").arg("-F").arg(&lookup).arg("-f").arg(f).stderr(Stdio::null()).output() {
+            found.read(&String::from_utf8_lossy(&out.stdout));
+        }
+    }
+    found.keys.retain(|k| !found.revoked.contains(k));
+    (resolved, found)
+}
+
+/// Host keys found for one host in the owner's `known_hosts` files.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct HostKeys {
+    /// `type base64`, to trust.
+    keys: Vec<String>,
+    /// `type base64` of `@revoked` lines: never trusted, and carried over so
+    /// the cowpoke refuses them too.
+    revoked: Vec<String>,
+}
+
+impl HostKeys {
+    /// Reads `ssh-keygen -F` output: `# Host … found` comments, plain lines,
+    /// and marker lines. `@cert-authority` lines are skipped: they vouch for
+    /// certificates, not for a key to copy.
+    fn read(&mut self, text: &str) {
+        for l in text.lines().filter(|l| !l.starts_with('#')) {
+            let fields: Vec<&str> = l.split_whitespace().collect();
+            let (list, rest) = match fields.first() {
+                Some(&"@revoked") => (&mut self.revoked, &fields[2.min(fields.len())..]),
+                Some(m) if m.starts_with('@') => continue,
+                Some(_) => (&mut self.keys, &fields[1..]),
+                None => continue,
+            };
+            if let [kind, blob, ..] = rest {
                 let k = format!("{kind} {blob}");
-                if !keys.contains(&k) {
-                    keys.push(k);
+                if !list.contains(&k) {
+                    list.push(k);
                 }
             }
         }
     }
-    (resolved, keys)
 }
 
-/// Puts `keys` in the cowpoke's `known_hosts` as `addr`'s, in place of any
-/// it had, so its ssh never has to take a key on first sight.
-fn seed_known_hosts(file: &Path, addr: &Address, keys: &[String]) -> Result<()> {
+/// The cowpoke's `known_hosts` has a key, or a revocation, for `addr`.
+fn knows_host(file: &Path, addr: &Address) -> bool {
+    let name = addr.known_hosts_name();
+    std::fs::read_to_string(file).unwrap_or_default().lines().any(|l| known_hosts_line_is_for(l, &name))
+}
+
+/// A `known_hosts` line written for exactly `name` (by `pair` or by ssh's
+/// accept-new, neither of which hashes or uses patterns).
+fn known_hosts_line_is_for(line: &str, name: &str) -> bool {
+    let mut fields = line.split_whitespace();
+    let hosts = match fields.next() {
+        Some(m) if m.starts_with('@') => fields.next(),
+        other => other,
+    };
+    hosts.is_some_and(|h| h.split(',').any(|h| h == name))
+}
+
+/// Puts `found` in the cowpoke's `known_hosts` as `addr`'s, in place of
+/// whatever it had for it: the keys to trust, and `@revoked` lines for the
+/// ones the owner revoked.
+fn seed_known_hosts(file: &Path, addr: &Address, found: &HostKeys) -> Result<()> {
     let name = addr.known_hosts_name();
     let existing = authorized_keys::read(file)?;
-    let mut lines: Vec<String> = existing
-        .lines()
-        .filter(|l| !l.split_whitespace().next().is_some_and(|hosts| hosts.split(',').any(|h| h == name)))
-        .map(String::from)
-        .collect();
-    lines.extend(keys.iter().map(|k| format!("{name} {k}")));
+    let mut lines: Vec<String> = existing.lines().filter(|l| !known_hosts_line_is_for(l, &name)).map(String::from).collect();
+    lines.extend(found.revoked.iter().map(|k| format!("@revoked {name} {k}")));
+    lines.extend(found.keys.iter().map(|k| format!("{name} {k}")));
     crate::store::write_atomic_with_mode(file, (lines.join("\n") + "\n").as_bytes(), 0o600)
 }
 
@@ -944,7 +1073,9 @@ pub fn pair(p: &Pair) -> Result<Paired> {
         let t = trust(&read_key_arg(key)?, &p.name)?;
         add_neighbor(&p.name, &addr)?;
         let report = format!(
-            "{} {}'s cowpoke here, reached at {addr}.\nTo finish, run this on {}:\n\n  yeehaw cowpoke trust {} --as {me}\n",
+            "{} {}'s cowpoke here, reached at {addr}.\n\
+             Host key: nothing verified {addr}'s here, so this cowpoke takes the one it sees on first contact (accept-new) and only that one after.\n\
+             To finish, run this on {}:\n\n  yeehaw cowpoke trust {} --as {me}\n",
             trust_word(&t),
             p.name,
             p.name,
@@ -970,7 +1101,8 @@ pub fn pair(p: &Pair) -> Result<Paired> {
             "Your own ssh can't reach {addr} ({}), so this side is done by hand.\n\
              Added {} as a neighbor here. Now run this on {}, then the line it prints back here:\n\n  \
              yeehaw cowpoke pair {me} {} --key {} --called {}\n\n\
-             If {} reaches this machine some other way than {back}, change that part.\n",
+             If {} reaches this machine some other way than {back}, change that part.\n\
+             Host keys: with nothing verified on either side, each cowpoke takes the other's host key on first contact (accept-new) and only that one after.\n",
             last_line(&found_err),
             p.name,
             p.name,
@@ -1013,15 +1145,24 @@ pub fn pair(p: &Pair) -> Result<Paired> {
         trust_word(&t).to_lowercase(),
         p.name
     );
-    if host_keys.is_empty() {
+    let hk = reach.known_hosts_name();
+    if host_keys.keys.is_empty() {
+        if !host_keys.revoked.is_empty() {
+            seed_known_hosts(&known_hosts_path(), &reach, &host_keys)?;
+        }
         out.push_str(&format!(
-            "Your known_hosts has no key for {} to give this cowpoke, so it takes the one it sees on first contact.\n",
-            reach.known_hosts_name()
+            "Host key: your known_hosts has no verified key for {hk}, so this cowpoke takes the one it sees on first contact (accept-new) and only that one after.\n"
         ));
     } else {
         seed_known_hosts(&known_hosts_path(), &reach, &host_keys)?;
-        out.push_str(&format!("This cowpoke knows {}'s host key from your known_hosts.\n", reach.known_hosts_name()));
+        out.push_str(&format!(
+            "Host key: this cowpoke has the key your own ssh verified for {hk} and connects only with it (StrictHostKeyChecking=yes).\n"
+        ));
     }
+    out.push_str(&format!(
+        "On {}, nothing verified this machine's host key, so its cowpoke takes the one it sees on first contact (the ping below) and only that one after.\n",
+        p.name
+    ));
     let mut ok = true;
     match ping(&p.name) {
         Ok(a) => out.push_str(&format!("\x1b[32m✓\x1b[0m {me} → {}: {a}\n", p.name)),
@@ -1095,7 +1236,7 @@ mod tests {
             format!("command=\"'/home/alex/.local/bin/yeehaw' cowpoke receive --from cowpoke@porch\",restrict {KEY} yeehaw-cowpoke:porch")
         );
         assert_eq!(sshd_argv(&line), ["/home/alex/.local/bin/yeehaw", "cowpoke", "receive", "--from", "cowpoke@porch"]);
-        assert_eq!(ours(&line), Some(("porch", KEY.to_string())));
+        assert_eq!(ours(&line), Some(("porch".to_string(), KEY.to_string())));
     }
 
     #[test]
@@ -1104,7 +1245,7 @@ mod tests {
             let line = authorized_line(Path::new(exe), KEY, "saddlebag").unwrap();
             assert_eq!(sshd_argv(&line), [exe, "cowpoke", "receive", "--from", "cowpoke@saddlebag"], "{line}");
             assert!(line.ends_with(&format!(",restrict {KEY} yeehaw-cowpoke:saddlebag")));
-            assert_eq!(ours(&line).map(|(n, _)| n), Some("saddlebag"), "{line}");
+            assert_eq!(ours(&line).map(|(n, _)| n).as_deref(), Some("saddlebag"), "{line}");
             assert_eq!(forced_program(&line).as_deref(), Some(exe));
         }
         assert!(authorized_line(Path::new("/x/new\nline/yeehaw"), KEY, "porch").is_err());
@@ -1174,18 +1315,15 @@ mod tests {
     }
 
     #[test]
-    fn only_lines_in_our_exact_form_are_ours_to_change() {
+    fn an_owners_line_that_only_looks_like_ours_is_left_alone() {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("authorized_keys");
         let exe = Path::new("/x/yeehaw");
-        // The owner's lines whose comment merely looks like ours.
+        // The owner's lines whose comment merely looks like ours: no receive command.
         let lookalike = format!("{KEY2} yeehaw-cowpoke:porch");
         let own_command = format!("command=\"/usr/bin/backup\",restrict {KEY2} yeehaw-cowpoke:saddlebag");
-        let other_from = format!(
-            "command=\"'/x/yeehaw' cowpoke receive --from cowpoke@saddlebag\",restrict {KEY2} yeehaw-cowpoke:porch"
-        );
-        for theirs in [&lookalike, &own_command, &other_from] {
-            assert_eq!(ours(theirs), None, "{theirs}");
+        for theirs in [&lookalike, &own_command] {
+            assert_eq!(classify(theirs), KeyLineKind::Other, "{theirs}");
             std::fs::write(&f, format!("{theirs}\n")).unwrap();
             assert!(!untrust_in(&f, "porch").unwrap() && !untrust_in(&f, "saddlebag").unwrap());
             assert!(trusted_in(&f).unwrap().is_empty());
@@ -1195,6 +1333,73 @@ mod tests {
             assert!(now.starts_with(&format!("{theirs}\n")) && now.lines().count() == 2, "{now}");
             // And their key, on a line that isn't ours, can't be trusted.
             assert!(trust_in(&f, exe, KEY2, "loft").is_err());
+        }
+    }
+
+    #[test]
+    fn our_lines_are_read_the_way_sshd_reads_them() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("authorized_keys");
+        let exe = Path::new("/x/yeehaw");
+        let canonical = authorized_line(exe, KEY, "porch").unwrap();
+        let blob = key_blob(KEY);
+        let variants = [
+            format!("   {canonical}"),
+            format!("\t{canonical}  "),
+            canonical.replacen(",restrict ", ",restrict  \t ", 1).replacen(&format!("{blob} "), &format!("{blob}\t\t"), 1),
+            format!("restrict,command=\"'/x/yeehaw' cowpoke receive --from cowpoke@porch\" {KEY} yeehaw-cowpoke:porch"),
+            format!("RESTRICT,Command=\"/x/yeehaw  cowpoke   receive --from cowpoke@porch\" {KEY} yeehaw-cowpoke:porch"),
+            format!("command=\"\\\"/x/yeehaw\\\" cowpoke receive --from cowpoke@porch\",restrict {KEY} yeehaw-cowpoke:porch"),
+        ];
+        for v in &variants {
+            assert_eq!(ours(v), Some(("porch".to_string(), KEY.to_string())), "{v:?}");
+            // untrust takes it out, and says so truthfully.
+            std::fs::write(&f, format!("{v}\n")).unwrap();
+            assert!(untrust_in(&f, "porch").unwrap(), "{v:?}");
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), "");
+            // A new key for porch replaces it: the old key doesn't stay live.
+            std::fs::write(&f, format!("{v}\n")).unwrap();
+            assert_eq!(trust_in(&f, exe, KEY2, "porch").unwrap(), Trust::Replaced, "{v:?}");
+            let now = std::fs::read_to_string(&f).unwrap();
+            assert!(!now.contains(blob) && now.lines().count() == 1, "{now}");
+            // The same key under another name replaces it too.
+            std::fs::write(&f, format!("{v}\n")).unwrap();
+            assert_eq!(trust_in(&f, exe, KEY, "saddlebag").unwrap(), Trust::Replaced, "{v:?}");
+            assert!(!std::fs::read_to_string(&f).unwrap().contains("cowpoke@porch"));
+        }
+    }
+
+    #[test]
+    fn a_receive_line_not_in_our_form_is_refused_not_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("authorized_keys");
+        let exe = Path::new("/x/yeehaw");
+        let canonical = authorized_line(exe, KEY, "porch").unwrap();
+        let suspects = [
+            // Other options: from= narrows it, no-pty instead of restrict leaves forwarding on.
+            format!("from=\"192.0.2.0/24\",{canonical}"),
+            canonical.replacen(",restrict ", ",no-pty ", 1),
+            // A command that does more than receive.
+            canonical.replacen("cowpoke@porch\"", "cowpoke@porch; id\"", 1),
+            // Its --from and its comment disagree.
+            canonical.replacen("--from cowpoke@porch", "--from cowpoke@saddlebag", 1),
+            // Our receive command under someone else's comment.
+            canonical.replacen("yeehaw-cowpoke:porch", "alex@example.com", 1),
+        ];
+        for bad in &suspects {
+            assert!(matches!(classify(bad), KeyLineKind::Suspect { .. }), "{bad}");
+            let text = format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwner alex@example.com\n{bad}\n");
+            std::fs::write(&f, &text).unwrap();
+            let err = untrust_in(&f, "porch").unwrap_err().to_string();
+            assert!(err.contains("line 2") && err.contains("isn't in the form Yeehaw writes"), "{err}");
+            assert!(trust_in(&f, exe, KEY2, "porch").is_err(), "{bad}");
+            assert!(trust_in(&f, exe, KEY, "loft").is_err(), "same key, other name: {bad}");
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), text, "left as it was");
+            let t = trusted_in(&f).unwrap();
+            assert_eq!(t.len(), 1);
+            assert!(t[0].warnings().join(" ").contains("isn't in the form Yeehaw writes"), "{:?}", t[0]);
+            // Unrelated names and keys can still be managed.
+            assert_eq!(trust_in(&f, exe, KEY2, "loft").unwrap(), Trust::Added);
         }
     }
 
@@ -1455,7 +1660,7 @@ mod tests {
 
     #[test]
     fn ssh_uses_only_the_cowpokes_key_and_known_hosts() {
-        let a = ssh_args(Path::new("/r/cowpoke/id_ed25519"), Path::new("/r/cowpoke/known_hosts"), &Address::parse("alex@[2001:db8::3]:2200").unwrap());
+        let a = ssh_args(Path::new("/r/cowpoke/id_ed25519"), Path::new("/r/cowpoke/known_hosts"), &Address::parse("alex@[2001:db8::3]:2200").unwrap(), false);
         let s = a.join(" ");
         for want in [
             "-F /dev/null", "-T", "-i /r/cowpoke/id_ed25519", "-o IdentitiesOnly=yes", "-o BatchMode=yes", "-o ConnectTimeout=10",
@@ -1465,8 +1670,9 @@ mod tests {
         }
         assert_eq!(a[a.len() - 3..], ["--", "alex@2001:db8::3", REMOTE_COMMAND]);
         assert!(!s.contains("owner") && !s.contains("cowpoke@"), "the sender's name is never sent: {s}");
-        let a = ssh_args(Path::new("/k"), Path::new("/h"), &Address::parse("alex@porch.example.com").unwrap());
+        let a = ssh_args(Path::new("/k"), Path::new("/h"), &Address::parse("alex@porch.example.com").unwrap(), true);
         assert!(!a.contains(&"-p".to_string()));
+        assert!(a.contains(&"StrictHostKeyChecking=yes".to_string()) && !a.join(" ").contains("accept-new"));
     }
 
     #[test]
@@ -1513,12 +1719,32 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("known_hosts");
         let addr = Address::parse("alex@192.0.2.4:2222").unwrap();
-        std::fs::write(&f, "[192.0.2.4]:2222 ssh-ed25519 AAAAold\nporch.example.com ssh-ed25519 AAAAkeep\n").unwrap();
-        seed_known_hosts(&f, &addr, &["ssh-ed25519 AAAAnew".into(), "ecdsa-sha2-nistp256 AAAAnew2".into()]).unwrap();
+        assert!(!knows_host(&f, &addr));
+        std::fs::write(&f, "[192.0.2.4]:2222 ssh-ed25519 AAAAold\n@revoked [192.0.2.4]:2222 ssh-ed25519 AAAAgone\nporch.example.com ssh-ed25519 AAAAkeep\n").unwrap();
+        assert!(knows_host(&f, &addr));
+        assert!(!knows_host(&f, &Address::parse("alex@192.0.2.4").unwrap()), "port 22 is another entry");
+        let found = HostKeys { keys: vec!["ssh-ed25519 AAAAnew".into(), "ecdsa-sha2-nistp256 AAAAnew2".into()], revoked: vec!["ssh-ed25519 AAAAbad".into()] };
+        seed_known_hosts(&f, &addr, &found).unwrap();
         assert_eq!(
             std::fs::read_to_string(&f).unwrap(),
-            "porch.example.com ssh-ed25519 AAAAkeep\n[192.0.2.4]:2222 ssh-ed25519 AAAAnew\n[192.0.2.4]:2222 ecdsa-sha2-nistp256 AAAAnew2\n"
+            "porch.example.com ssh-ed25519 AAAAkeep\n@revoked [192.0.2.4]:2222 ssh-ed25519 AAAAbad\n[192.0.2.4]:2222 ssh-ed25519 AAAAnew\n[192.0.2.4]:2222 ecdsa-sha2-nistp256 AAAAnew2\n"
         );
+    }
+
+    #[test]
+    fn revoked_host_keys_stay_revoked() {
+        // What `ssh-keygen -F` prints for a host with a key, a revoked old key,
+        // and a CA line: the revoked key is never trusted, and goes along as revoked.
+        let out = "# Host [192.0.2.4]:2222 found: line 3\n\
+                   [192.0.2.4]:2222 ssh-ed25519 AAAAold\n\
+                   [192.0.2.4]:2222 ssh-ed25519 AAAAcurrent\n\
+                   # Host [192.0.2.4]:2222 found: line 7\n\
+                   @revoked * ssh-ed25519 AAAAold\n\
+                   @cert-authority *.example.com ssh-ed25519 AAAAca\n";
+        let mut found = HostKeys::default();
+        found.read(out);
+        found.keys.retain(|k| !found.revoked.contains(k));
+        assert_eq!(found, HostKeys { keys: vec!["ssh-ed25519 AAAAcurrent".into()], revoked: vec!["ssh-ed25519 AAAAold".into()] });
     }
 
     #[test]
