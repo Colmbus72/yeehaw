@@ -26,12 +26,6 @@ pub fn forced_command(exe: &Path, args: &str) -> Result<String> {
     Ok(format!("command=\"{}\"", command.replace('"', "\\\"")))
 }
 
-/// The forced command of an `authorized_keys` line that starts with it,
-/// unescaped as sshd does, and the rest of the line after its closing quote.
-pub fn read_forced_command(line: &str) -> Option<(String, &str)> {
-    read_forced_command_value(line.strip_prefix("command=")?)
-}
-
 /// The first word of a shell command, as sh reads it: enough for the
 /// `'…'` / `'\''` quoting [`forced_command`] writes, and plain words.
 pub fn first_word(cmd: &str) -> Option<String> {
@@ -376,10 +370,14 @@ mod tests {
         for exe in ODD {
             let opt = forced_command(Path::new(exe), "gate").unwrap();
             assert_eq!(sshd_argv(&opt), [exe, "gate"], "{opt}");
-            let line = format!("{opt},restrict k");
-            let (cmd, rest) = read_forced_command(&line).unwrap();
-            assert_eq!(rest, ",restrict k");
-            assert_eq!(first_word(&cmd).as_deref(), Some(exe));
+            let line = format!("{opt},restrict ssh-ed25519 AAAAkey c");
+            let t = tokenize(&line).unwrap();
+            let cmd = t.options[0].value.as_deref().unwrap();
+            assert_eq!((t.kind, t.blob, t.comment), ("ssh-ed25519", "AAAAkey", "c"));
+            assert_eq!(first_word(cmd).as_deref(), Some(exe));
+            if let Some(words) = shell_words(cmd) {
+                assert_eq!(words, [exe, "gate"]);
+            }
         }
         // Ordinary paths come out as they always have.
         assert_eq!(forced_command(Path::new("/Users/x/.local/bin/yeehaw"), "gate").unwrap(), "command=\"'/Users/x/.local/bin/yeehaw' gate\"");

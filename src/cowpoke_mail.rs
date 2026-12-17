@@ -412,9 +412,15 @@ pub fn trusted_in(path: &Path) -> Result<Vec<Trusted>> {
         .collect())
 }
 
-/// The program a line's `command="…"` runs, read as sshd and then sh read it.
+/// The program a line's `command="…"` runs, read as sshd and then sh read
+/// it: wherever the option sits among the others, whatever the spacing.
 fn forced_program(line: &str) -> Option<String> {
-    authorized_keys::first_word(&authorized_keys::read_forced_command(line)?.0)
+    let t = authorized_keys::tokenize(line)?;
+    let command = t.options.iter().find(|o| o.name == "command")?.value.as_deref()?;
+    match authorized_keys::shell_words(command) {
+        Some(words) => words.into_iter().next(),
+        None => authorized_keys::first_word(command),
+    }
 }
 
 fn write_authorized(path: &Path, before: &str, lines: &[&str]) -> Result<()> {
@@ -735,8 +741,9 @@ fn deliver_to(name: &str, text: &str) -> Result<String> {
     anyhow::ensure!(text.len() <= MAX_MESSAGE, "message too long: the most a cowpoke takes is {} KB", MAX_MESSAGE / 1024);
     let addr = neighbor(name).ok_or_else(|| anyhow!("no neighbor called {name}: yeehaw cowpoke pair {name} <user@host[:port]>"))?;
     let public = ensure_key()?;
+    let verified = knows_host(&known_hosts_path(), &addr)?;
     let mut child = Command::new("ssh")
-        .args(ssh_args(&key_path(), &known_hosts_path(), &addr, knows_host(&known_hosts_path(), &addr)))
+        .args(ssh_args(&key_path(), &known_hosts_path(), &addr, verified))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -936,9 +943,7 @@ fn owner_view(addr: &Address, identity: Option<&str>) -> (Address, HostKeys) {
         (Some(h), port) if out.status.success() => Address::checked(opt("user").or(addr.user.clone()), &h, port).unwrap_or_else(|_| addr.clone()),
         _ => addr.clone(),
     };
-    // ssh looks a HostKeyAlias up as written, with no port; else `host` or
-    // `[host]:port`.
-    let lookup = opt("hostkeyalias").unwrap_or_else(|| resolved.known_hosts_name());
+    let lookups = host_key_lookups(opt("hostkeyalias"), &resolved);
     let home = dirs::home_dir().unwrap_or_default();
     let files: Vec<PathBuf> = [opt("userknownhostsfile"), opt("globalknownhostsfile")]
         .into_iter()
@@ -951,12 +956,31 @@ fn owner_view(addr: &Address, identity: Option<&str>) -> (Address, HostKeys) {
         .collect();
     let mut found = HostKeys::default();
     for f in files.iter().filter(|f| f.is_file()) {
-        if let Ok(out) = Command::new("ssh-keygen").arg("-F").arg(&lookup).arg("-f").arg(f).stderr(Stdio::null()).output() {
-            found.read(&String::from_utf8_lossy(&out.stdout));
+        for (name, revocations_only) in &lookups {
+            if let Ok(out) = Command::new("ssh-keygen").arg("-F").arg(name).arg("-f").arg(f).stderr(Stdio::null()).output() {
+                found.read(&String::from_utf8_lossy(&out.stdout), *revocations_only);
+            }
         }
     }
     found.keys.retain(|k| !found.revoked.contains(k));
     (resolved, found)
+}
+
+/// The names ssh checks `known_hosts` under for `addr`, each with whether
+/// only its `@revoked` entries apply. A HostKeyAlias is looked up as written,
+/// with no port, and nothing else. Otherwise `host`, or `[host]:port` on
+/// another port, where ssh also honours revocations filed under the bare
+/// `host` (OpenSSH's `check_host_key`).
+fn host_key_lookups(alias: Option<String>, addr: &Address) -> Vec<(String, bool)> {
+    if let Some(a) = alias {
+        return vec![(a, false)];
+    }
+    let name = addr.known_hosts_name();
+    if name == addr.host {
+        vec![(name, false)]
+    } else {
+        vec![(name, false), (addr.host.clone(), true)]
+    }
 }
 
 /// Host keys found for one host in the owner's `known_hosts` files.
@@ -973,12 +997,14 @@ impl HostKeys {
     /// Reads `ssh-keygen -F` output: `# Host … found` comments, plain lines,
     /// and marker lines. `@cert-authority` lines are skipped: they vouch for
     /// certificates, not for a key to copy.
-    fn read(&mut self, text: &str) {
+    /// With `revocations_only`, only `@revoked` lines count.
+    fn read(&mut self, text: &str, revocations_only: bool) {
         for l in text.lines().filter(|l| !l.starts_with('#')) {
             let fields: Vec<&str> = l.split_whitespace().collect();
             let (list, rest) = match fields.first() {
                 Some(&"@revoked") => (&mut self.revoked, &fields[2.min(fields.len())..]),
                 Some(m) if m.starts_with('@') => continue,
+                Some(_) if revocations_only => continue,
                 Some(_) => (&mut self.keys, &fields[1..]),
                 None => continue,
             };
@@ -993,9 +1019,13 @@ impl HostKeys {
 }
 
 /// The cowpoke's `known_hosts` has a key, or a revocation, for `addr`.
-fn knows_host(file: &Path, addr: &Address) -> bool {
+/// `false` only when it genuinely doesn't (a missing file has nothing): a
+/// file that can't be read is an error, never a reason to trust a host on
+/// first contact.
+fn knows_host(file: &Path, addr: &Address) -> Result<bool> {
     let name = addr.known_hosts_name();
-    std::fs::read_to_string(file).unwrap_or_default().lines().any(|l| known_hosts_line_is_for(l, &name))
+    let text = authorized_keys::read(file).context("can't tell which host keys this cowpoke trusts")?;
+    Ok(text.lines().any(|l| known_hosts_line_is_for(l, &name)))
 }
 
 /// A `known_hosts` line written for exactly `name` (by `pair` or by ssh's
@@ -1719,10 +1749,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("known_hosts");
         let addr = Address::parse("alex@192.0.2.4:2222").unwrap();
-        assert!(!knows_host(&f, &addr));
+        assert!(!knows_host(&f, &addr).unwrap());
         std::fs::write(&f, "[192.0.2.4]:2222 ssh-ed25519 AAAAold\n@revoked [192.0.2.4]:2222 ssh-ed25519 AAAAgone\nporch.example.com ssh-ed25519 AAAAkeep\n").unwrap();
-        assert!(knows_host(&f, &addr));
-        assert!(!knows_host(&f, &Address::parse("alex@192.0.2.4").unwrap()), "port 22 is another entry");
+        assert!(knows_host(&f, &addr).unwrap());
+        assert!(!knows_host(&f, &Address::parse("alex@192.0.2.4").unwrap()).unwrap(), "port 22 is another entry");
         let found = HostKeys { keys: vec!["ssh-ed25519 AAAAnew".into(), "ecdsa-sha2-nistp256 AAAAnew2".into()], revoked: vec!["ssh-ed25519 AAAAbad".into()] };
         seed_known_hosts(&f, &addr, &found).unwrap();
         assert_eq!(
@@ -1742,9 +1772,74 @@ mod tests {
                    @revoked * ssh-ed25519 AAAAold\n\
                    @cert-authority *.example.com ssh-ed25519 AAAAca\n";
         let mut found = HostKeys::default();
-        found.read(out);
+        found.read(out, false);
         found.keys.retain(|k| !found.revoked.contains(k));
         assert_eq!(found, HostKeys { keys: vec!["ssh-ed25519 AAAAcurrent".into()], revoked: vec!["ssh-ed25519 AAAAold".into()] });
+    }
+
+    #[test]
+    fn a_known_hosts_that_cant_be_read_never_means_first_contact() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let addr = Address::parse("alex@192.0.2.4:2222").unwrap();
+        let f = d.path().join("known_hosts");
+        assert!(!knows_host(&f, &addr).unwrap(), "a missing file has no hosts");
+        std::fs::write(&f, "porch.example.com ssh-ed25519 AAAAkeep\n").unwrap();
+        assert!(!knows_host(&f, &addr).unwrap());
+        std::fs::write(&f, "[192.0.2.4]:2222 ssh-ed25519 AAAAk\n").unwrap();
+        assert!(knows_host(&f, &addr).unwrap());
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&f).is_err() {
+            assert!(knows_host(&f, &addr).is_err(), "unreadable");
+        }
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(knows_host(d.path(), &addr).is_err(), "a folder where the file should be");
+
+        // Sending stops there, before any ssh runs.
+        crate::testing::with_temp_ranch(|_| {
+            std::fs::create_dir_all(known_hosts_path()).unwrap();
+            add_neighbor("porch", &Address::parse("alex@127.0.0.1:9").unwrap()).unwrap();
+            let err = format!("{:#}", send("porch", "hi").unwrap_err());
+            assert!(err.contains("can't tell which host keys this cowpoke trusts"), "{err}");
+        });
+    }
+
+    #[test]
+    fn revocations_under_the_bare_host_apply_on_other_ports() {
+        let on = |a: &str| Address::parse(a).unwrap();
+        assert_eq!(host_key_lookups(None, &on("alex@192.0.2.4")), [("192.0.2.4".to_string(), false)]);
+        assert_eq!(
+            host_key_lookups(None, &on("alex@192.0.2.4:2222")),
+            [("[192.0.2.4]:2222".to_string(), false), ("192.0.2.4".to_string(), true)]
+        );
+        assert_eq!(host_key_lookups(Some("saddlebag-hk".into()), &on("alex@192.0.2.4:2222")), [("saddlebag-hk".to_string(), false)]);
+
+        // What `ssh-keygen -F` finds for each: the bare host's own keys are for
+        // port 22 and stay out; its revocations come in.
+        let mut found = HostKeys::default();
+        found.read("[192.0.2.4]:2222 ssh-ed25519 AAAAcurrent\n", false);
+        found.read("# Host 192.0.2.4 found: line 1\n192.0.2.4 ssh-ed25519 AAAAport22\n@revoked 192.0.2.4 ssh-ed25519 AAAAstolen\n", true);
+        assert_eq!(found, HostKeys { keys: vec!["ssh-ed25519 AAAAcurrent".into()], revoked: vec!["ssh-ed25519 AAAAstolen".into()] });
+        // A key revoked under the bare host is never trusted on the port either.
+        found.read("[192.0.2.4]:2222 ssh-ed25519 AAAAstolen\n", false);
+        found.keys.retain(|k| !found.revoked.contains(k));
+        assert_eq!(found.keys, ["ssh-ed25519 AAAAcurrent"]);
+    }
+
+    #[test]
+    fn a_gone_yeehaw_is_flagged_whatever_the_options_order() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("authorized_keys");
+        let gone = d.path().join("Cellar/yeehaw/0.1.31/bin/yeehaw");
+        let line = format!("  RESTRICT,command=\"'{}'  cowpoke receive --from cowpoke@porch\"\t{KEY} yeehaw-cowpoke:porch", gone.display());
+        assert_eq!(forced_program(&line).as_deref(), Some(gone.to_str().unwrap()));
+        std::fs::write(&f, format!("{line}\n")).unwrap();
+        let t = trusted_in(&f).unwrap();
+        assert!(t[0].exe_missing, "{:?}", t[0]);
+        assert!(t[0].warnings().join(" ").contains("no longer exists"));
+        // The same, with the path double-quoted inside the command.
+        let line = format!("restrict,command=\"\\\"{}\\\" cowpoke receive --from cowpoke@porch\" {KEY} yeehaw-cowpoke:porch", gone.display());
+        assert_eq!(forced_program(&line).as_deref(), Some(gone.to_str().unwrap()));
     }
 
     #[test]
