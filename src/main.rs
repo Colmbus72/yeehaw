@@ -251,11 +251,19 @@ fn handle_cowpoke_subcommand(args: &[String]) {
             }
         }
         Some("pair") => {
-            let usage = || anyhow::anyhow!(
-                "usage: yeehaw cowpoke pair <name> <user@host[:port] | barn> [--back <user@host[:port]>]\n  \
+            const PAIR_HELP: &str = "usage: yeehaw cowpoke pair <name> <user@host[:port] | barn> [--back <user@host[:port]>]\n  \
                  Pairs this cowpoke with another machine's, so each can mail the other.\n  \
-                 --back is how that machine reaches this one, when it can't work it out."
-            );
+                 --back is how that machine reaches this one, when it can't work it out.\n\n  \
+                 Host keys: when your own ssh reaches the other machine, its host key is taken from your\n  \
+                 known_hosts, as your ssh verified it, and this cowpoke connects only with that key\n  \
+                 (StrictHostKeyChecking=yes); a key your ssh doesn't accept stops the pairing. Only where\n  \
+                 nothing verified exists (the other machine reaching back here, or pairing by hand) does a\n  \
+                 cowpoke take the key it sees on first contact (accept-new), and only that key after.";
+            if args.iter().any(|a| a == "--help" || a == "-h") {
+                println!("{PAIR_HELP}");
+                return;
+            }
+            let usage = || anyhow::anyhow!("{PAIR_HELP}");
             let flag = |f: &str| args.iter().position(|a| a == f).map(|i| args.get(i + 1).cloned().unwrap_or_else(|| fail(usage())));
             let positional: Vec<&String> = {
                 let mut v = Vec::new();
