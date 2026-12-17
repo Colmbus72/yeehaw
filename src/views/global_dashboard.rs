@@ -11,6 +11,7 @@ use crate::components::panel::Panel;
 use crate::components::path_input::{self, PathInputState, PathInputAction};
 use crate::components::text_input::TextInput;
 use crate::config;
+use crate::harness::{self, HarnessKey};
 use crate::remote_grid::RemoteFrame;
 use crate::signals;
 use crate::ssh;
@@ -47,6 +48,9 @@ pub struct GlobalDashboard {
     /// This barn's cowpoke, if hired. Set by the app from config; the window
     /// and its status are read from `windows` at render time.
     pub cowpoke_name: Option<String>,
+    /// The agent keys a project row answers to (`c` → Claude, and whatever
+    /// the Harnesses page added). Set by the app from config.
+    pub harnesses: Vec<HarnessKey>,
     focused_panel: FocusedPanel,
     projects_state: ListState,
     barns_state: ListState,
@@ -95,6 +99,7 @@ impl GlobalDashboard {
             new_worm_command: String::new(),
             filter: ListFilter::new(),
             cowpoke_name: None,
+            harnesses: harness::default_keys(),
         }
     }
 
@@ -304,7 +309,7 @@ impl GlobalDashboard {
         // filtered row opens exactly what is drawn.
         let (items, session_map) =
             list::filter_items(row_items(&rows), &self.filter_for(FocusedPanel::Sessions));
-        let project_map = list::filter_items(build_project_items(projects, windows), &self.filter_for(FocusedPanel::Projects)).1;
+        let project_map = list::filter_items(build_project_items(projects, windows, &self.harnesses), &self.filter_for(FocusedPanel::Projects)).1;
         let barn_map = self.barn_map(barns);
         let worm_map = list::filter_items(worm_items_by_name(worms), &self.filter_for(FocusedPanel::Worms)).1;
         let mapped = |map: &[usize], sel: usize| map.get(sel).copied();
@@ -324,7 +329,11 @@ impl GlobalDashboard {
                     KeyCode::Char('k') => self.projects_state.select_prev(),
                     KeyCode::Char('g') => self.projects_state.select_first(),
                     KeyCode::Char('G') => self.projects_state.select_last(count),
-                    KeyCode::Char('c') => if let Some(i) = sel { return DashboardAction::NewClaude(i) },
+                    KeyCode::Char(c) if harness::harness_for(&self.harnesses, c).is_some() => {
+                        if let (Some(i), Some(h)) = (sel, harness::harness_for(&self.harnesses, c)) {
+                            return DashboardAction::NewAgent(i, h);
+                        }
+                    }
                     KeyCode::Char('d') => if let Some(i) = sel { return DashboardAction::RequestDeleteProject(i) },
                     _ => {}
                 }
@@ -578,7 +587,7 @@ impl GlobalDashboard {
             hints: Some("[n] new  [d] delete  [/] filter"),
         };
         let projects_inner = projects_panel.render(frame, left_panels[0]);
-        let (project_items, _) = list::filter_items(build_project_items(projects, windows), &self.filter_for(FocusedPanel::Projects));
+        let (project_items, _) = list::filter_items(build_project_items(projects, windows, &self.harnesses), &self.filter_for(FocusedPanel::Projects));
         list::render_filtered_list(
             frame, projects_inner, &project_items,
             &mut self.projects_state,
@@ -761,7 +770,7 @@ impl GlobalDashboard {
     }
 }
 
-fn build_project_items(projects: &[Project], windows: &[TmuxWindow]) -> Vec<ListItem> {
+fn build_project_items(projects: &[Project], windows: &[TmuxWindow], harnesses: &[HarnessKey]) -> Vec<ListItem> {
     projects.iter().map(|p| {
         let session_count = windows.iter()
             .filter(|w| w.index > 0 && w.name.starts_with(&p.name))
@@ -776,7 +785,7 @@ fn build_project_items(projects: &[Project], windows: &[TmuxWindow]) -> Vec<List
             label: p.name.clone(),
             status: Some(if session_count > 0 { ItemStatus::Active } else { ItemStatus::Inactive }),
             meta,
-            actions: vec![RowAction { key: "c".to_string(), label: "claude".to_string() }],
+            actions: harness::row_actions(harnesses),
             ..Default::default()
         }
     }).collect()
@@ -1331,6 +1340,32 @@ mod tests {
     /// through this accessor. Every other panel must report nothing, or `C-d`
     /// anywhere on the dashboard would tear down whichever barn row happened to
     /// be selected underneath.
+    /// Each configured harness key on a project row starts that harness there,
+    /// and the row draws one hint per key. An unbound letter does nothing.
+    #[test]
+    fn a_harness_key_on_a_project_row_starts_that_harness() {
+        use crate::harness::{Harness, HarnessKey};
+        let projects: Vec<Project> = vec![serde_yaml::from_str("name: api\npath: /tmp/api\n").unwrap()];
+        let mut dash = GlobalDashboard::new();
+        let press = |dash: &mut GlobalDashboard, c: char| {
+            dash.handle_input(KeyCode::Char(c), &projects, &[], &[], &[], &no_frames(), &no_stale())
+        };
+
+        assert!(matches!(press(&mut dash, 'c'), DashboardAction::NewAgent(0, Harness::Claude)));
+        assert!(matches!(press(&mut dash, 'o'), DashboardAction::None), "codex is off by default");
+
+        dash.harnesses = vec![
+            HarnessKey { key: 'c', harness: Harness::Claude, model: None },
+            HarnessKey { key: 'o', harness: Harness::Codex, model: None },
+        ];
+        assert!(matches!(press(&mut dash, 'o'), DashboardAction::NewAgent(0, Harness::Codex)));
+        assert!(matches!(press(&mut dash, 'c'), DashboardAction::NewAgent(0, Harness::Claude)));
+
+        let items = build_project_items(&projects, &[], &dash.harnesses);
+        let keys: Vec<&str> = items[0].actions.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(keys, ["c", "o"]);
+    }
+
     #[test]
     fn the_focused_barn_index_is_none_unless_the_barns_panel_has_focus() {
         let mut dash = GlobalDashboard::new();

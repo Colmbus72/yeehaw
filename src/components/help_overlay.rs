@@ -1,6 +1,8 @@
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph};
 
+use crate::harness::HarnessKey;
+
 const BRAND_COLOR: Color = Color::Rgb(212, 160, 32);
 
 /// Columns the key column is right-aligned in, before its 2 spaces either side.
@@ -21,7 +23,26 @@ const FOOTER: &str = "Press ? or Esc to close";
 
 struct HotkeyGroup {
     title: &'static str,
-    keys: Vec<(&'static str, &'static str)>,
+    /// Owned because the agent rows are built from the configured keys.
+    keys: Vec<(String, String)>,
+}
+
+fn owned(keys: &[(&str, &str)]) -> Vec<(String, String)> {
+    keys.iter().map(|(k, d)| (k.to_string(), d.to_string())).collect()
+}
+
+/// One row per configured agent key, `describe` saying what it does there.
+///
+/// From the keys actually on offer, so the overlay names the letter the user
+/// picked on the Harnesses page and drops a harness that is off or missing.
+fn agent_rows(agents: &[HarnessKey], describe: impl Fn(&HarnessKey) -> String) -> Vec<(String, String)> {
+    agents.iter().map(|k| (k.key.to_string(), describe(k))).collect()
+}
+
+/// Insert `rows` into `keys` right after the row whose key is `after`.
+fn insert_after(keys: &mut Vec<(String, String)>, after: &str, rows: Vec<(String, String)>) {
+    let at = keys.iter().position(|(k, _)| k == after).map_or(0, |i| i + 1);
+    keys.splice(at..at, rows);
 }
 
 /// Columns the widest row of these groups needs.
@@ -44,9 +65,9 @@ fn content_width(groups: &[HotkeyGroup]) -> usize {
     w
 }
 
-pub fn render_help_overlay(frame: &mut Frame, area: Rect, scope: &str) {
+pub fn render_help_overlay(frame: &mut Frame, area: Rect, scope: &str, agents: &[HarnessKey]) {
     // Build the content first: both dimensions of the box come from it.
-    let groups = get_hotkey_groups(scope);
+    let groups = get_hotkey_groups(scope, agents);
 
     let mut lines: Vec<Line> = Vec::new();
 
@@ -61,7 +82,7 @@ pub fn render_help_overlay(frame: &mut Frame, area: Rect, scope: &str) {
             let padded_key = format!("  {:>width$}  ", key, width = KEY_COL);
             lines.push(Line::from(vec![
                 Span::styled(padded_key, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-                Span::styled(*desc, Style::default().fg(Color::DarkGray)),
+                Span::styled(desc.as_str(), Style::default().fg(Color::DarkGray)),
             ]));
         }
 
@@ -104,7 +125,7 @@ pub fn render_help_overlay(frame: &mut Frame, area: Rect, scope: &str) {
     frame.render_widget(text, inner);
 }
 
-fn get_hotkey_groups(scope: &str) -> Vec<HotkeyGroup> {
+fn get_hotkey_groups(scope: &str, agents: &[HarnessKey]) -> Vec<HotkeyGroup> {
     let mut groups = Vec::new();
 
     // Navigation (always present for non-global)
@@ -115,7 +136,7 @@ fn get_hotkey_groups(scope: &str) -> Vec<HotkeyGroup> {
     if scope != "global" && scope != "sessiongrid" {
         groups.push(HotkeyGroup {
             title: "Navigation",
-            keys: vec![
+            keys: owned(&[
                 ("j / ↓", "Move down"),
                 ("k / ↑", "Move up"),
                 ("g", "Go to top"),
@@ -124,7 +145,7 @@ fn get_hotkey_groups(scope: &str) -> Vec<HotkeyGroup> {
                 ("Enter", "Select item"),
                 ("/", "Filter the focused list"),
                 ("Esc", "Clear filter / go back"),
-            ],
+            ]),
         });
     }
 
@@ -132,7 +153,7 @@ fn get_hotkey_groups(scope: &str) -> Vec<HotkeyGroup> {
         "global" => {
             groups.push(HotkeyGroup {
                 title: "Navigation",
-                keys: vec![
+                keys: owned(&[
                     ("j / ↓", "Move down"),
                     ("k / ↑", "Move up"),
                     ("Tab", "Switch panel"),
@@ -142,65 +163,71 @@ fn get_hotkey_groups(scope: &str) -> Vec<HotkeyGroup> {
                     // Two namespaces, deliberately: a barn waking up must never
                     // renumber a local session under the user's fingers.
                     ("A-Z", "Jump to a session on a connected barn"),
-                ],
+                ]),
             });
-            groups.push(HotkeyGroup {
-                title: "Actions",
-                keys: vec![
-                    ("c", "Open Claude / connect to barn"),
-                    ("C-d", "Disconnect from barn"),
-                    ("s", "SSH to barn / open shell"),
-                    ("n", "Create new item"),
-                    ("d", "Delete item"),
-                    ("v", "Live session grid"),
-                    ("C-s", "Sync with connected barns"),
-                ],
-            });
+            let mut keys = agent_rows(agents, |k| format!("Open {} in project", k.harness.label()));
+            // `c` on the Barns panel connects, whatever the agents use. Folded
+            // into the agent row when that is also `c`, as it is by default.
+            match keys.iter_mut().find(|(k, _)| k == "c") {
+                Some(row) => row.1.push_str(" / connect to barn"),
+                None => keys.push(("c".into(), "Connect to barn".into())),
+            }
+            keys.extend(owned(&[
+                ("C-d", "Disconnect from barn"),
+                ("s", "SSH to barn / open shell"),
+                ("n", "Create new item"),
+                ("d", "Delete item"),
+                ("v", "Live session grid"),
+                ("C-s", "Sync with connected barns"),
+                ("a", "Agents: which key opens which harness"),
+            ]));
+            groups.push(HotkeyGroup { title: "Actions", keys });
             groups.push(HotkeyGroup {
                 title: "System",
-                keys: vec![
+                keys: owned(&[
                     ("C-r", "Restart Yeehaw"),
                     ("q", "Detach session"),
                     ("Q", "Quit & kill session"),
                     ("?", "Toggle help"),
-                ],
+                ]),
             });
         }
         "project" => {
             groups.push(HotkeyGroup {
                 title: "Actions",
-                keys: vec![
+                keys: owned(&[
                     ("1-9", "Switch to that session"),
-                    ("c", "Open Claude for livestock"),
                     ("s", "Open shell for livestock"),
                     ("w", "Open wiki"),
                     ("i", "Open issues"),
                     ("e", "Edit project"),
                     ("v", "Live session grid"),
-                ],
+                ]),
             });
+            let rows = agent_rows(agents, |k| format!("Open {} for livestock", k.harness.label()));
+            insert_after(&mut groups.last_mut().expect("just pushed").keys, "1-9", rows);
         }
         "barn" => {
             groups.push(HotkeyGroup {
                 title: "Actions",
-                keys: vec![
+                keys: owned(&[
                     ("c", "Connect to barn"),
                     ("C-d", "Disconnect from barn"),
                     ("s", "SSH to barn"),
                     ("e", "Edit barn"),
                     ("v", "Live session grid"),
-                ],
+                ]),
             });
         }
         "worm" => {
             groups.push(HotkeyGroup {
                 title: "Actions",
-                keys: vec![
+                keys: owned(&[
                     ("t", "Toggle worm enabled/disabled"),
                     ("r", "Run worm now"),
                     ("e", "Edit worm"),
                     ("d", "Delete worm"),
-                ],
+                ]),
             });
         }
         // The live session grid. Every key here is answered by
@@ -213,49 +240,50 @@ fn get_hotkey_groups(scope: &str) -> Vec<HotkeyGroup> {
         "sessiongrid" => {
             groups.push(HotkeyGroup {
                 title: "Session Grid",
-                keys: vec![
+                keys: owned(&[
                     ("1-9", "Jump to that session"),
-                    ("c", "Claude sessions only"),
+                    ("c", "Agent sessions only (Claude, Codex)"),
                     ("l", "Local sessions only"),
                     ("f", "Open the filter"),
                     ("v / Esc", "Back"),
-                ],
+                ]),
             });
             groups.push(HotkeyGroup {
                 title: "Filter",
-                keys: vec![
+                keys: owned(&[
                     ("j / k", "Move"),
                     ("Space", "Toggle row"),
                     ("Esc / f", "Close filter"),
-                ],
+                ]),
             });
             groups.push(HotkeyGroup {
                 title: "System",
-                keys: vec![
+                keys: owned(&[
                     ("C-r", "Restart Yeehaw"),
                     ("?", "Toggle help"),
-                ],
+                ]),
             });
         }
         "livestock" => {
             groups.push(HotkeyGroup {
                 title: "Actions",
-                keys: vec![
+                keys: owned(&[
                     ("1-9", "Switch to that session"),
-                    ("c", "Open Claude"),
                     ("s", "Open shell"),
                     ("l", "View logs"),
                     ("e", "Edit livestock"),
-                ],
+                ]),
             });
+            let rows = agent_rows(agents, |k| format!("Open {}", k.harness.label()));
+            insert_after(&mut groups.last_mut().expect("just pushed").keys, "1-9", rows);
         }
         _ => {
             // Generic scope
             groups.push(HotkeyGroup {
                 title: "Actions",
-                keys: vec![
+                keys: owned(&[
                     ("Esc", "Go back"),
-                ],
+                ]),
             });
         }
     }
@@ -297,7 +325,7 @@ mod tests {
         terminal
             .draw(|f| {
                 let area = f.area();
-                render_help_overlay(f, area, scope);
+                render_help_overlay(f, area, scope, &crate::harness::default_keys());
             })
             .expect("draw");
         let buf = terminal.backend().buffer().clone();
@@ -322,7 +350,7 @@ mod tests {
         // and would also match the letter `c` in any word on the screen.
         for scope in SCOPES {
             let rows = screen(scope, 120, 40);
-            for group in get_hotkey_groups(scope) {
+            for group in get_hotkey_groups(scope, &crate::harness::default_keys()) {
                 assert!(
                     rows.iter().any(|r| r.contains(group.title)),
                     "scope {scope:?} lost the {:?} heading off the overlay:\n{}",
@@ -381,6 +409,40 @@ mod tests {
         assert!(
             text.contains("Local sessions only"),
             "`l` is listed without saying what it does:\n{text}"
+        );
+    }
+
+    /// The overlay names the keys the user chose, not the defaults: give
+    /// Codex `b` and the help says `b`; switch Claude off and it says nothing
+    /// about Claude.
+    #[test]
+    fn the_help_names_the_configured_agent_keys() {
+        use crate::harness::{Harness, HarnessKey};
+        let agents = [HarnessKey { key: 'b', harness: Harness::Codex, model: None }];
+        let row = |scope: &str, key: &str| -> Option<String> {
+            get_hotkey_groups(scope, &agents)
+                .into_iter()
+                .flat_map(|g| g.keys)
+                .find(|(k, _)| k == key)
+                .map(|(_, d)| d)
+        };
+        assert_eq!(row("global", "b").as_deref(), Some("Open Codex in project"));
+        assert_eq!(row("global", "c").as_deref(), Some("Connect to barn"), "c still connects");
+        assert_eq!(row("project", "b").as_deref(), Some("Open Codex for livestock"));
+        assert_eq!(row("livestock", "b").as_deref(), Some("Open Codex"));
+        assert!(row("global", "o").is_none(), "no hard-coded o");
+        for scope in ["global", "project", "livestock"] {
+            let all: Vec<String> = get_hotkey_groups(scope, &agents).into_iter().flat_map(|g| g.keys).map(|(_, d)| d).collect();
+            assert!(!all.iter().any(|d| d.contains("Claude")), "{scope}: Claude is off: {all:?}");
+        }
+        assert_eq!(
+            get_hotkey_groups("global", &crate::harness::default_keys())
+                .into_iter()
+                .flat_map(|g| g.keys)
+                .find(|(k, _)| k == "c")
+                .map(|(_, d)| d)
+                .as_deref(),
+            Some("Open Claude in project / connect to barn"),
         );
     }
 }

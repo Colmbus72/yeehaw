@@ -2,6 +2,8 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph, Wrap};
 
+use crate::harness::Harness;
+
 const BRAND_COLOR: Color = Color::Rgb(212, 160, 32);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -12,8 +14,12 @@ pub enum ClaudeSplashAction {
     Tick,
 }
 
+/// The countdown shown before an agent window opens: the context it was
+/// given and the yeehaw tools it can call. Named for Claude, where it began;
+/// a Codex session gets the same screen with its own name on it.
 #[derive(Debug, Clone)]
 pub struct ClaudeSplashState {
+    pub harness: Harness,
     pub countdown: u8,
     pub paused: bool,
     pub focused_panel: usize, // 0 = left (system prompt), 1 = right (tools)
@@ -22,8 +28,9 @@ pub struct ClaudeSplashState {
 }
 
 impl ClaudeSplashState {
-    pub fn new() -> Self {
+    pub fn new(harness: Harness) -> Self {
         Self {
+            harness,
             countdown: 3,
             paused: false,
             focused_panel: 0,
@@ -102,11 +109,11 @@ pub fn render(
     let status = if state.paused {
         format!("  PAUSED ({}s) - press Space to resume", state.countdown)
     } else {
-        format!("  Launching Claude in {}s...", state.countdown)
+        format!("  Launching {} in {}s...", state.harness.label(), state.countdown)
     };
     let header = Paragraph::new(Line::from(vec![
         Span::styled(
-            " Claude Session ",
+            format!(" {} Session ", state.harness.label()),
             Style::default()
                 .fg(BRAND_COLOR)
                 .add_modifier(Modifier::BOLD),
@@ -128,7 +135,12 @@ pub fn render(
         .borders(Borders::ALL)
         .border_style(Style::default().fg(left_border_color))
         .title(Span::styled(
-            " System Prompt ",
+            match state.harness {
+                // Appended to Claude Code's own system prompt.
+                Harness::Claude => " System Prompt ",
+                // Codex's `developer_instructions`, added to its own.
+                Harness::Codex => " Instructions ",
+            },
             Style::default().fg(if left_focused { BRAND_COLOR } else { Color::DarkGray }),
         ))
         .padding(Padding::horizontal(1));

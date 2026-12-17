@@ -2742,6 +2742,77 @@ this_barn: imac
         });
     }
 
+    /// A config written before harnesses existed has no `harnesses:` key, and
+    /// has to keep meaning what it meant: `c` starts Claude, nothing else.
+    #[test]
+    fn a_config_from_before_harnesses_loads_as_c_for_claude() {
+        testing::with_temp_ranch(|_| {
+            ensure_config_dirs();
+            crate::store::write_atomic(&config_file(), "version: 1\neditor: nvim\nthis_barn: example-host\n").unwrap();
+
+            let cfg = load_config();
+            assert_eq!(cfg.harnesses, crate::harness::default_bindings());
+            assert_eq!(cfg.editor, "nvim");
+        });
+    }
+
+    /// A hand-edited entry that does not parse costs that entry only. If it
+    /// failed the whole `Config`, `load_config`'s `unwrap_or_default` would
+    /// quietly drop this machine's barn name and cowpoke along with it.
+    #[test]
+    fn a_bad_harness_entry_costs_only_itself() {
+        testing::with_temp_ranch(|_| {
+            ensure_config_dirs();
+            let yaml = "\
+version: 1
+this_barn: example-host
+harnesses:
+  - key: c
+    harness: claude
+  - key: x
+    harness: not-a-harness
+  - key: o
+    harness: codex
+    model: example-model
+";
+            crate::store::write_atomic(&config_file(), yaml).unwrap();
+
+            let cfg = load_config();
+            assert_eq!(cfg.this_barn.as_deref(), Some("example-host"));
+            let got: Vec<(&str, crate::harness::Harness, Option<&str>)> = cfg
+                .harnesses
+                .iter()
+                .map(|b| (b.key.as_str(), b.harness, b.model.as_deref()))
+                .collect();
+            assert_eq!(
+                got,
+                vec![
+                    ("c", crate::harness::Harness::Claude, None),
+                    ("o", crate::harness::Harness::Codex, Some("example-model")),
+                ],
+            );
+        });
+    }
+
+    #[test]
+    fn harness_bindings_survive_a_save() {
+        testing::with_temp_ranch(|_| {
+            let mut cfg = load_config();
+            cfg.harnesses.push(crate::harness::HarnessBinding {
+                key: "o".into(),
+                harness: crate::harness::Harness::Codex,
+                model: None,
+            });
+            save_config(&cfg).unwrap();
+            assert_eq!(load_config().harnesses, cfg.harnesses);
+
+            // Switching everything off is a choice, not a missing key.
+            cfg.harnesses.clear();
+            save_config(&cfg).unwrap();
+            assert!(load_config().harnesses.is_empty());
+        });
+    }
+
     /// The same file, re-saved: the stale `slack:` block does not come back.
     ///
     /// Asserted because it is the half of the story the test above does not
