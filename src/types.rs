@@ -120,10 +120,15 @@ pub struct Config {
     pub harnesses: Vec<crate::harness::HarnessBinding>,
 }
 
-/// A barn's cowpoke: its long-running Claude session. See `crate::cowpoke`.
+/// A barn's cowpoke: its long-running agent session. See `crate::cowpoke`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CowpokeConfig {
     pub name: String,
+    /// Which CLI it runs on. Absent (every cowpoke hired before this existed)
+    /// means Claude, and Claude is left unwritten so those files stay as they
+    /// were.
+    #[serde(default, skip_serializing_if = "crate::harness::Harness::is_claude")]
+    pub harness: crate::harness::Harness,
 }
 
 impl Default for Config {

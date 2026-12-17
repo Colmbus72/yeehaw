@@ -42,6 +42,7 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
 use crate::cowpoke;
+use crate::harness::Harness;
 use crate::signals::SessionStatus;
 use crate::tmux;
 
@@ -50,8 +51,11 @@ use crate::tmux;
 const BACKLOG_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The transcript the cowpoke is writing: the newest `.jsonl` in its Claude
-/// project folder.
+/// project folder, or for a Codex cowpoke its session's rollout file.
 pub fn transcript() -> Option<PathBuf> {
+    if cowpoke::running_harness() == Harness::Codex {
+        return cowpoke::codex_conversation(&cowpoke::dir()).map(|s| s.path);
+    }
     let projects = dirs::home_dir()?.join(".claude/projects");
     let folder = cowpoke::conversation_folder(&projects, &cowpoke::dir())?;
     std::fs::read_dir(folder)
@@ -60,6 +64,157 @@ pub fn transcript() -> Option<PathBuf> {
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
         .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+}
+
+/// The line parser for the harness the cowpoke runs on.
+fn parser() -> fn(&str) -> Vec<Value> {
+    match cowpoke::running_harness() {
+        Harness::Claude => events_from_line,
+        Harness::Codex => codex_events_from_line,
+    }
+}
+
+/// Turn one line of a Codex rollout into zero or more events: the same
+/// events a Claude transcript yields, so the phone needs no second reader.
+///
+/// Read from `response_item` records (the conversation as the model sees
+/// it) and `compacted`. Codex's own context — developer instructions, the
+/// environment block, AGENTS.md — arrives as user or developer messages too,
+/// and is left out. Rollouts carry no AskUserQuestion, background tasks or
+/// helpers, so those events never appear for Codex.
+pub fn codex_events_from_line(line: &str) -> Vec<Value> {
+    let Ok(rec) = serde_json::from_str::<Value>(line) else { return Vec::new() };
+    let t = rec["timestamp"]
+        .as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.timestamp())
+        .unwrap_or(0);
+    let p = &rec["payload"];
+    // Codex ids every item; `ordinal` is the fallback, unique per file.
+    let id = p["id"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}:{}", rec["timestamp"].as_str().unwrap_or(""), rec["ordinal"]));
+    let mut out = Vec::new();
+    match (rec["type"].as_str(), p["type"].as_str()) {
+        (Some("compacted"), _) => out.push(json!({"type":"compacted","t":t})),
+        (Some("response_item"), Some("message")) => {
+            let text = p["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|b| matches!(b["type"].as_str(), Some("input_text" | "output_text")))
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let text = text.trim();
+            match p["role"].as_str() {
+                Some("assistant") if !text.is_empty() => {
+                    out.push(json!({"type":"reply","id":id,"t":t,"text":text}));
+                }
+                Some("user") if !text.is_empty() && !codex_context(text) => {
+                    let (from, body) = unwrap_envelope(text);
+                    out.push(json!({"type":"message","id":id,"t":t,"from":from,"text":body}));
+                }
+                _ => {}
+            }
+        }
+        (Some("response_item"), Some(kind @ ("function_call" | "custom_tool_call" | "local_shell_call"))) => {
+            let name = p["name"].as_str().unwrap_or(if kind == "local_shell_call" { "shell" } else { "tool" });
+            // `function_call` carries JSON in a string; `custom_tool_call`
+            // free text (Codex's `exec` sends a line of script).
+            let input = match kind {
+                "function_call" => p["arguments"].as_str().and_then(|a| serde_json::from_str(a).ok()).unwrap_or(Value::Null),
+                "local_shell_call" => p["action"].clone(),
+                _ => Value::Null,
+            };
+            let summary = match (&input, p["input"].as_str()) {
+                (Value::Object(_), _) => codex_tool_summary(&input),
+                (_, Some(text)) => script_command(text).unwrap_or_else(|| first_line(text)),
+                _ => String::new(),
+            };
+            let detail = match p["input"].as_str() {
+                Some(text) => json!([["input", clip(text, DETAIL_CHARS)]]),
+                None => tool_detail(&input),
+            };
+            out.push(json!({"type":"tool","id":id,"t":t,"name":short_tool(name),"summary":summary,
+                "call":p["call_id"].as_str().unwrap_or(""),"detail":detail}));
+        }
+        (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
+            let output = &p["output"];
+            let text = match output {
+                Value::String(s) => s.clone(),
+                Value::Object(o) => o.get("content").and_then(Value::as_str).unwrap_or("").to_string(),
+                Value::Array(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
+                _ => String::new(),
+            };
+            out.push(json!({"type":"result","id":id,"t":t,"call":p["call_id"].as_str().unwrap_or(""),
+                "text":result_excerpt(&Value::String(text)),"error":output["success"] == false}));
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Text Codex puts in a user message on its own account: the environment
+/// block, AGENTS.md, skill and instruction blocks. All open with a tag or the
+/// AGENTS.md heading. A ranch message also opens with a tag, and is kept.
+fn codex_context(text: &str) -> bool {
+    let text = text.trim_start();
+    (text.starts_with('<') && !text.starts_with("<ranch-message") && !text.starts_with("<pasted_content"))
+        || text.starts_with("# AGENTS.md")
+}
+
+/// The fields Codex's own tools carry, then the common ones.
+fn codex_tool_summary(input: &Value) -> String {
+    let cmd = match &input["cmd"] {
+        Value::String(s) => Some(s.clone()),
+        _ => None,
+    }
+    .or_else(|| {
+        // `command` is an argv here: `["bash", "-lc", "ls"]` reads as `ls`.
+        input["command"].as_array().map(|a| {
+            let words: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+            match words.as_slice() {
+                [_, flag, script] if flag.starts_with('-') && flag.contains('c') => script.to_string(),
+                _ => words.join(" "),
+            }
+        })
+    });
+    match cmd {
+        Some(c) => first_line(&c),
+        None => tool_summary(input),
+    }
+}
+
+/// The shell command inside a line of Codex's `exec` script:
+/// `tools.exec_command({cmd:"ls -la", …})` → `ls -la`.
+fn script_command(text: &str) -> Option<String> {
+    let rest = &text[text.find("cmd:\"")? + 5..];
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(first_line(&out)),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// One line of at most 80 characters.
+fn first_line(text: &str) -> String {
+    let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() > 80 {
+        format!("{}…", one.chars().take(79).collect::<String>())
+    } else {
+        one
+    }
 }
 
 /// Turn one transcript line into zero or more events.
@@ -318,6 +473,10 @@ pub fn agent_events(transcript: &Path, agent: &str) -> Result<Vec<Value>> {
 
 /// `yeehaw cowpoke agent <id>`: a helper's steps, one event per line.
 pub fn print_agent(agent: &str) -> Result<()> {
+    anyhow::ensure!(
+        cowpoke::running_harness() == Harness::Claude,
+        "helpers aren't available for a Codex cowpoke"
+    );
     let path = transcript().context("no cowpoke conversation on this barn")?;
     let mut out = std::io::stdout().lock();
     for e in agent_events(&path, agent)? {
@@ -421,11 +580,12 @@ pub fn tail(lines: usize, follow: bool) -> Result<()> {
     // `offset` always points at the first byte not yet turned into events:
     // the start of an unfinished last line, which is read again next time.
     let mut file = transcript();
+    let mut parse = parser();
     let mut offset = 0u64;
     if let Some(path) = &file {
         let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let start = len.saturating_sub(BACKLOG_BYTES);
-        let (events, end, _) = read_from(path, start, start > 0)?;
+        let (events, end, _) = read_from(path, start, start > 0, parse)?;
         for e in events.iter().skip(events.len().saturating_sub(lines)) {
             emit(&mut out, e)?;
         }
@@ -445,16 +605,23 @@ pub fn tail(lines: usize, follow: bool) -> Result<()> {
     }
 
     let mut last_ping = Instant::now();
+    // Finding a Codex rollout reads the head of every session file, so it is
+    // looked for every few seconds rather than every half second.
+    let mut ticks: u32 = 0;
     loop {
         std::thread::sleep(Duration::from_millis(500));
+        ticks = ticks.wrapping_add(1);
         // A restarted cowpoke may write a new transcript file.
-        let newest = transcript();
-        if newest != file {
-            file = newest;
-            offset = 0;
+        if cowpoke::running_harness() == Harness::Claude || ticks.is_multiple_of(10) {
+            let newest = transcript();
+            if newest != file {
+                file = newest;
+                parse = parser();
+                offset = 0;
+            }
         }
         if let Some(path) = &file {
-            let (events, end, _) = read_from(path, offset, false)?;
+            let (events, end, _) = read_from(path, offset, false, parse)?;
             for e in &events {
                 emit(&mut out, e)?;
             }
@@ -482,7 +649,7 @@ pub fn tail(lines: usize, follow: bool) -> Result<()> {
 /// Events from `path` starting at byte `start`. Returns them, the offset of
 /// the first byte not consumed (the start of an unfinished last line, if any),
 /// and that unfinished line. `skip_first` drops a line cut by `start`.
-fn read_from(path: &Path, start: u64, skip_first: bool) -> Result<(Vec<Value>, u64, String)> {
+fn read_from(path: &Path, start: u64, skip_first: bool, parse: fn(&str) -> Vec<Value>) -> Result<(Vec<Value>, u64, String)> {
     let mut f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
     let start = start.min(len);
@@ -496,7 +663,7 @@ fn read_from(path: &Path, start: u64, skip_first: bool) -> Result<(Vec<Value>, u
         if i == 0 && skip_first {
             continue;
         }
-        events.extend(events_from_line(line));
+        events.extend(parse(line));
     }
     let rest = String::from_utf8_lossy(&buf[complete..]).to_string();
     Ok((events, start + complete as u64, rest))
@@ -523,7 +690,9 @@ pub fn answer(allow: bool) -> Result<()> {
     let screen = prompt_text(&w.pane_id).unwrap_or_default();
     let key = if allow {
         anyhow::ensure!(
-            screen.lines().any(|l| l.starts_with("❯ 1.") || l.starts_with("> 1.")),
+            // `❯` Claude, `›` Codex: both draw their approval menu with the
+            // first option ("Yes") selected.
+            screen.lines().any(|l| l.starts_with("❯ 1.") || l.starts_with("> 1.") || l.starts_with("› 1.")),
             "couldn't find the prompt's \"Yes\" option selected; answer it in the window"
         );
         "Enter"
@@ -806,11 +975,11 @@ mod tests {
         let p = d.path().join("t.jsonl");
         let msg = |id: &str| line(json!({"type":"user","uuid":id,"message":{"content":"hi"}}));
         std::fs::write(&p, format!("{}\n{}", msg("a"), &msg("b")[..10])).unwrap();
-        let (e, end, rest) = read_from(&p, 0, false).unwrap();
+        let (e, end, rest) = read_from(&p, 0, false, events_from_line).unwrap();
         assert_eq!(e.len(), 1);
         assert!(!rest.is_empty());
         std::fs::write(&p, format!("{}\n{}\n", msg("a"), msg("b"))).unwrap();
-        let (e, _, rest) = read_from(&p, end, false).unwrap();
+        let (e, _, rest) = read_from(&p, end, false, events_from_line).unwrap();
         assert_eq!(e.len(), 1);
         assert_eq!(e[0]["id"], "b");
         assert!(rest.is_empty());
@@ -822,8 +991,81 @@ mod tests {
         let p = d.path().join("t.jsonl");
         let msg = |id: &str| line(json!({"type":"user","uuid":id,"message":{"content":"hi"}}));
         std::fs::write(&p, format!("{}\n{}\n", msg("a"), msg("b"))).unwrap();
-        let (e, _, _) = read_from(&p, 5, true).unwrap();
+        let (e, _, _) = read_from(&p, 5, true, events_from_line).unwrap();
         assert_eq!(e.len(), 1);
         assert_eq!(e[0]["id"], "b");
+    }
+
+    // ----- Codex rollouts -----
+
+    fn codex(kind: &str, ordinal: u32, payload: Value) -> String {
+        json!({"timestamp":"2026-12-14T21:40:21.656Z","ordinal":ordinal,"type":kind,"payload":payload}).to_string()
+    }
+
+    #[test]
+    fn a_codex_conversation_reads_as_the_same_events() {
+        let msg = codex("response_item", 9, json!({"type":"message","id":"msg_1","role":"user",
+            "content":[{"type":"input_text","text":"<ranch-message from=\"worm:nightly\" at=\"2026-12-14 14:40\">\nBuild failed.\n</ranch-message>"}]}));
+        let e = codex_events_from_line(&msg);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0]["type"], "message");
+        assert_eq!(e[0]["from"], "worm:nightly");
+        assert_eq!(e[0]["text"], "Build failed.");
+        assert_eq!(e[0]["id"], "msg_1");
+        assert_eq!(e[0]["t"], 1797284421);
+
+        let typed = codex("response_item", 10, json!({"type":"message","id":"msg_2","role":"user",
+            "content":[{"type":"input_text","text":"how's the disk?"}]}));
+        assert_eq!(codex_events_from_line(&typed)[0]["from"], "window");
+
+        let reply = codex("response_item", 12, json!({"type":"message","id":"msg_3","role":"assistant",
+            "content":[{"type":"output_text","text":"Plenty free."}]}));
+        let e = codex_events_from_line(&reply);
+        assert_eq!((e[0]["type"].as_str(), e[0]["text"].as_str()), (Some("reply"), Some("Plenty free.")));
+    }
+
+    /// Codex's own context arrives as user and developer messages; none of
+    /// it is the conversation.
+    #[test]
+    fn codex_context_messages_are_left_out() {
+        for (role, text) in [
+            ("user", "<environment_context>\n  <cwd>/tmp/example</cwd>\n</environment_context>"),
+            ("user", "# AGENTS.md instructions for /tmp/example\n\n…"),
+            ("developer", "<permissions instructions>…"),
+        ] {
+            let l = codex("response_item", 3, json!({"type":"message","id":"m","role":role,
+                "content":[{"type":"input_text","text":text}]}));
+            assert!(codex_events_from_line(&l).is_empty(), "{text}");
+        }
+        for kind in ["session_meta", "turn_context", "event_msg", "world_state"] {
+            assert!(codex_events_from_line(&codex(kind, 1, json!({"type":"x"}))).is_empty(), "{kind}");
+        }
+        assert!(codex_events_from_line("not json").is_empty());
+    }
+
+    #[test]
+    fn codex_tool_calls_and_results_pair_up_by_call() {
+        let script = codex("response_item", 79, json!({"type":"custom_tool_call","id":"ctc_1","call_id":"call_a","name":"exec",
+            "input":"text(await tools.exec_command({cmd:\"du -sh \\\"/tmp/my dir\\\"\",max_output_tokens:1000}));\n"}));
+        let e = codex_events_from_line(&script);
+        assert_eq!(e[0]["type"], "tool");
+        assert_eq!(e[0]["name"], "exec");
+        assert_eq!(e[0]["summary"], "du -sh \"/tmp/my dir\"");
+        assert_eq!(e[0]["call"], "call_a");
+
+        let func = codex("response_item", 80, json!({"type":"function_call","id":"fc_1","call_id":"call_b",
+            "name":"mcp__yeehaw__list_projects","arguments":"{\"command\":[\"bash\",\"-lc\",\"ls -la\"]}"}));
+        let e = codex_events_from_line(&func);
+        assert_eq!(e[0]["name"], "yeehaw list_projects");
+        assert_eq!(e[0]["summary"], "ls -la");
+
+        let out = codex("response_item", 81, json!({"type":"custom_tool_call_output","id":"ctco_1","call_id":"call_a",
+            "output":"12K\t/tmp/my dir"}));
+        let e = codex_events_from_line(&out);
+        assert_eq!((e[0]["type"].as_str(), e[0]["call"].as_str()), (Some("result"), Some("call_a")));
+        assert_eq!(e[0]["text"], "12K\t/tmp/my dir");
+
+        let compacted = codex("compacted", 67, json!({"message":"","replacement_history":[]}));
+        assert_eq!(codex_events_from_line(&compacted)[0]["type"], "compacted");
     }
 }
