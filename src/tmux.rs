@@ -623,9 +623,31 @@ pub fn create_agent_window_with_env(
     context: &str,
     env: &[(&str, &str)],
 ) -> Result<u32> {
+    create_agent_window_with_prompt(harness, model, working_dir, window_name, context, env, None)
+}
+
+/// [`create_agent_window_with_env`] that also hands the agent its first
+/// prompt on the command line.
+///
+/// For Codex, whose `SessionStart` hook only runs at the first turn: a
+/// session started without a prompt never reports in, so mail queued for
+/// that hook would never go. Claude reports in at startup and takes its
+/// first prompt from its hook instead, so this is Codex-only.
+pub fn create_agent_window_with_prompt(
+    harness: Harness,
+    model: Option<&str>,
+    working_dir: &str,
+    window_name: &str,
+    context: &str,
+    env: &[(&str, &str)],
+    prompt: Option<&str>,
+) -> Result<u32> {
     let cmd = match harness {
         Harness::Claude => claude_session_command(model, context),
-        Harness::Codex => crate::harness::codex_session_command(model, context)?,
+        Harness::Codex => {
+            let base = crate::harness::codex_session_command(model, context)?;
+            crate::harness::with_initial_prompt(&base, prompt, Some(&crate::harness::spill_dir()))?
+        }
     };
     let env: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     let mut args: Vec<&str> = vec![

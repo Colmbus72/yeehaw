@@ -108,13 +108,23 @@ fn handle_cowpoke_subcommand(args: &[String]) {
         std::process::exit(1);
     };
     match args.get(2).map(|s| s.as_str()) {
-        Some("hire") => match args.get(3) {
-            Some(name) => match cowpoke::hire(name) {
-                Ok(idx) => println!("\x1b[32m✓\x1b[0m {} is on the job in window {}", name.trim(), idx),
-                Err(e) => fail(e),
-            },
-            None => fail(anyhow::anyhow!("usage: yeehaw cowpoke hire <name>")),
-        },
+        Some("hire") => {
+            let usage = || anyhow::anyhow!("usage: yeehaw cowpoke hire <name> [--harness claude|codex]");
+            let harness = match args.iter().position(|a| a == "--harness") {
+                Some(i) => match args.get(i + 1).and_then(|h| harness::Harness::parse(h)) {
+                    Some(h) => h,
+                    None => fail(usage()),
+                },
+                None => harness::Harness::Claude,
+            };
+            match args.get(3).filter(|a| !a.starts_with("--")) {
+                Some(name) => match cowpoke::hire(name, harness) {
+                    Ok(idx) => println!("\x1b[32m✓\x1b[0m {} is on the job in window {}", name.trim(), idx),
+                    Err(e) => fail(e),
+                },
+                None => fail(usage()),
+            }
+        }
         Some("start") => match cowpoke::ensure_running() {
             Some(Ok(idx)) => println!("\x1b[32m✓\x1b[0m cowpoke running in window {}", idx),
             Some(Err(e)) => fail(e),
@@ -232,7 +242,7 @@ fn handle_cowpoke_subcommand(args: &[String]) {
             None => println!("no cowpoke"),
         },
         _ => {
-            eprintln!("Usage: yeehaw cowpoke <hire NAME|start|status|say [--from WHO] [TEXT]|tail --json [--lines N] [--follow]|answer allow|deny|choose CALL PICKS|agent ID|upload NAME BYTES|compact|deliver>");
+            eprintln!("Usage: yeehaw cowpoke <hire NAME [--harness claude|codex]|start|status|say [--from WHO] [TEXT]|tail --json [--lines N] [--follow]|answer allow|deny|choose CALL PICKS|agent ID|upload NAME BYTES|compact|deliver>");
             eprintln!("  say reads TEXT from stdin when none is given. WHO defaults to {}.", cowpoke::OWNER);
             std::process::exit(1);
         }

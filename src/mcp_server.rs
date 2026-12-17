@@ -480,9 +480,9 @@ struct StartSessionParams {
     project: String,
     /// The session's first prompt: the whole task, self-contained
     prompt: String,
-    /// Window name, short and specific (e.g. "porch-tests"). Default: <project>-claude
+    /// Window name, short and specific (e.g. "porch-tests"). Default: <project>-<harness>
     name: Option<String>,
-    /// "claude" (default). "codex" needs the next Yeehaw
+    /// "claude" (default) or "codex", if installed on this barn
     harness: Option<String>,
 }
 
@@ -1810,12 +1810,12 @@ impl YeehawServer {
         ok_text(&crate::sessions::list_text())
     }
 
-    #[tool(description = "Open a visible Claude session in a project's folder on this barn and give it a task, so long work (a build, a feature, an investigation) runs there and you stay free. The prompt goes in once Claude is ready. You get a message when it finishes its turn or hits a permission prompt; check on it with read_session, steer it with send_to_session. Returns its id")]
+    #[tool(description = "Open a visible agent session (Claude, or Codex with harness: \"codex\") in a project's folder on this barn and give it a task, so long work (a build, a feature, an investigation) runs there and you stay free. The prompt goes in once the agent is ready. You get a message when it finishes its turn or hits a permission prompt; check on it with read_session, steer it with send_to_session. Returns its id")]
     async fn start_session(&self, params: Parameters<StartSessionParams>) -> Result<CallToolResult, McpError> {
         let p = params.0;
         match crate::sessions::start(&p.project, &p.prompt, p.name.as_deref(), p.harness.as_deref()) {
             Ok(s) => ok_text(&format!(
-                "Started {} ({}) in {}. Its prompt goes in when Claude is ready; you'll get a message when it finishes or needs something.",
+                "Started {} ({}) in {}. Its prompt goes in once the agent is ready; you'll get a message when it finishes or needs something.",
                 s.pane, s.name, s.project
             )),
             Err(e) => err_text(&format!("Couldn't start a session: {e}")),
