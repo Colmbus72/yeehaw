@@ -551,7 +551,7 @@ pub fn create_ssh_window(window_name: &str, barn: &Barn, remote_path: &str) -> R
 }
 
 /// The `claude` invocation every Yeehaw-launched session starts from, before
-/// each caller appends its own tail (`-p <prompt>`, `--system-prompt <ctx>`).
+/// each caller appends its own tail (`-p <prompt>`, `--append-system-prompt <ctx>`).
 ///
 /// Every claude window has to go through here. `--settings` is what tells
 /// Claude Code to run the status hook, and a window launched without it reports
@@ -605,13 +605,17 @@ pub fn create_claude_window_with_context(
     window_name: &str,
     context: &str,
 ) -> Result<u32> {
+    // `--append-system-prompt`, not `--system-prompt`: the latter replaces
+    // Claude Code's whole default system prompt with these few lines of
+    // project context. `single_quote`, not `shell_escape`: the context is
+    // text, and a leading `~/` in it is not a path to expand.
     let claude_cmd = if context.is_empty() {
         claude_base_command()
     } else {
         format!(
-            "{} --system-prompt {}",
+            "{} --append-system-prompt {}",
             claude_base_command(),
-            shell_escape(context),
+            single_quote(context),
         )
     };
 
