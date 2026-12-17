@@ -5,6 +5,7 @@ mod connect;
 mod cowpoke;
 mod cowpoke_tail;
 mod cowpoke_ask;
+mod cowpoke_mail;
 mod window_app;
 mod invite;
 mod invite_poster;
@@ -95,11 +96,7 @@ fn main() -> Result<()> {
 }
 
 fn print_delivery(d: cowpoke::Delivery) {
-    match d {
-        cowpoke::Delivery::Delivered => println!("\x1b[32m✓\x1b[0m delivered"),
-        cowpoke::Delivery::Queued(why) => println!("queued: {}", why),
-        cowpoke::Delivery::Empty => println!("delivered"),
-    }
+    println!("{}", d.line());
 }
 
 fn handle_cowpoke_subcommand(args: &[String]) {
@@ -131,23 +128,33 @@ fn handle_cowpoke_subcommand(args: &[String]) {
             None => fail(anyhow::anyhow!("no cowpoke hired on this barn: yeehaw cowpoke hire <name>")),
         },
         Some("say") => {
-            let mut from = cowpoke::OWNER.to_string();
+            let mut from: Option<String> = None;
+            let mut to: Option<String> = None;
             let mut words: Vec<String> = Vec::new();
             let mut rest = args[3..].iter();
             while let Some(a) = rest.next() {
                 if words.is_empty() && (a == "--help" || a == "-h") {
-                    println!("yeehaw cowpoke say [--from WHO] [TEXT]\n\n\
+                    println!("yeehaw cowpoke say [--from WHO] [TEXT]\n\
+                              yeehaw cowpoke say --to NAME [TEXT]\n\n\
                               Queues TEXT for this barn's cowpoke. TEXT is read from stdin when none is given.\n\
-                              WHO defaults to {}. To reach another barn's cowpoke, run this on that barn.", cowpoke::OWNER);
+                              WHO defaults to {}. With --to, TEXT goes to the neighbor NAME's cowpoke instead\n\
+                              (see `yeehaw cowpoke pair`), and arrives there as from cowpoke@<this barn>.", cowpoke::OWNER);
                     return;
                 }
                 if a == "--from" {
-                    from = rest.next().cloned().unwrap_or_default();
+                    from = Some(rest.next().cloned().unwrap_or_default());
                 } else if let Some(v) = a.strip_prefix("--from=") {
-                    from = v.to_string();
+                    from = Some(v.to_string());
+                } else if a == "--to" {
+                    to = Some(rest.next().cloned().unwrap_or_default());
+                } else if let Some(v) = a.strip_prefix("--to=") {
+                    to = Some(v.to_string());
                 } else {
                     words.push(a.clone());
                 }
+            }
+            if to.is_some() && from.is_some() {
+                fail(anyhow::anyhow!("--to can't take --from: the other side decides who mail from this cowpoke is from"));
             }
             let text = if words.is_empty() {
                 use std::io::{IsTerminal, Read};
@@ -159,11 +166,126 @@ fn handle_cowpoke_subcommand(args: &[String]) {
             } else {
                 words.join(" ")
             };
-            match cowpoke::say(&from, &text) {
-                Ok(d) => print_delivery(d),
+            match to {
+                Some(to) => match cowpoke_mail::send(&to, &text) {
+                    Ok(answer) => println!("{to}: {answer}"),
+                    Err(e) => fail(e),
+                },
+                None => match cowpoke::say(from.as_deref().unwrap_or(cowpoke::OWNER), &text) {
+                    Ok(d) => print_delivery(d),
+                    Err(e) => fail(e),
+                },
+            }
+        }
+        // The forced command of a trusted cowpoke's key (see cowpoke_mail.rs).
+        // Its sender is the --from written into authorized_keys; it never
+        // looks at the command the client asked for.
+        Some("receive") => {
+            cowpoke_mail::prepare_forced_env();
+            match cowpoke_mail::receive(&args[3..], &mut std::io::stdin().lock()) {
+                Ok(line) => println!("{line}"),
                 Err(e) => fail(e),
             }
         }
+        Some("key") => match cowpoke_mail::ensure_key() {
+            Ok(k) => println!("{k}"),
+            Err(e) => fail(e),
+        },
+        Some("trust") => {
+            let usage = || anyhow::anyhow!("usage: yeehaw cowpoke trust <public key | key file> --as <name>");
+            let name = match args.iter().position(|a| a == "--as") {
+                Some(i) => args.get(i + 1).cloned().unwrap_or_else(|| fail(usage())),
+                None => fail(usage()),
+            };
+            let at = args.iter().position(|a| a == "--as").unwrap_or(args.len());
+            let key = args[3..at].join(" ");
+            if key.trim().is_empty() {
+                fail(usage());
+            }
+            match cowpoke_mail::read_key_arg(&key).and_then(|k| cowpoke_mail::trust(&k, &name)) {
+                Ok(cowpoke_mail::Trust::Unchanged) => println!("{name} is already trusted"),
+                Ok(_) => println!(
+                    "\x1b[32m✓\x1b[0m {name}'s cowpoke can send mail here; it arrives as from {}",
+                    cowpoke_mail::sender(&name)
+                ),
+                Err(e) => fail(e),
+            }
+        }
+        Some("untrust") => match args.get(3) {
+            Some(name) => match cowpoke_mail::untrust_in(&cowpoke_mail::authorized_keys(), name) {
+                Ok(true) => println!("\x1b[32m✓\x1b[0m {name}'s cowpoke can no longer send mail here"),
+                Ok(false) => fail(anyhow::anyhow!("{name} isn't trusted here")),
+                Err(e) => fail(e),
+            },
+            None => fail(anyhow::anyhow!("usage: yeehaw cowpoke untrust <name>")),
+        },
+        Some("trusted") => {
+            for (name, fp) in cowpoke_mail::trusted_in(&cowpoke_mail::authorized_keys()) {
+                println!("{name}  {fp}");
+            }
+        }
+        Some("neighbor") | Some("neighbors") => {
+            let usage = || anyhow::anyhow!("usage: yeehaw cowpoke neighbor add <name> <user@host[:port]> | remove <name> | list");
+            match (args.get(3).map(String::as_str), args.get(4), args.get(5)) {
+                (Some("add"), Some(name), Some(addr)) => {
+                    match cowpoke_mail::Address::parse(addr).and_then(|a| cowpoke_mail::add_neighbor(name, &a).map(|_| a)) {
+                        Ok(a) => println!("\x1b[32m✓\x1b[0m {name} is reached at {a}"),
+                        Err(e) => fail(e),
+                    }
+                }
+                (Some("remove"), Some(name), None) => match cowpoke_mail::remove_neighbor(name) {
+                    Ok(true) => println!("\x1b[32m✓\x1b[0m removed {name}"),
+                    Ok(false) => fail(anyhow::anyhow!("no neighbor called {name}")),
+                    Err(e) => fail(e),
+                },
+                (Some("list") | None, None, None) => {
+                    for (name, addr) in cowpoke_mail::neighbors() {
+                        println!("{name}  {addr}");
+                    }
+                }
+                _ => fail(usage()),
+            }
+        }
+        Some("pair") => {
+            let usage = || anyhow::anyhow!(
+                "usage: yeehaw cowpoke pair <name> <user@host[:port] | barn> [--back <user@host[:port]>]\n  \
+                 Pairs this cowpoke with another machine's, so each can mail the other.\n  \
+                 --back is how that machine reaches this one, when it can't work it out."
+            );
+            let flag = |f: &str| args.iter().position(|a| a == f).map(|i| args.get(i + 1).cloned().unwrap_or_else(|| fail(usage())));
+            let positional: Vec<&String> = {
+                let mut v = Vec::new();
+                let mut i = 3;
+                while i < args.len() {
+                    if args[i].starts_with("--") {
+                        i += 2;
+                    } else {
+                        v.push(&args[i]);
+                        i += 1;
+                    }
+                }
+                v
+            };
+            let [name, target] = positional.as_slice() else { fail(usage()) };
+            let p = cowpoke_mail::Pair {
+                name: name.to_string(),
+                target: target.to_string(),
+                back: flag("--back"),
+                key: flag("--key"),
+                called: flag("--called"),
+            };
+            match cowpoke_mail::pair(&p) {
+                Ok(report) => print!("{report}"),
+                Err(e) => fail(e),
+            }
+        }
+        Some("ping") => match args.get(3) {
+            Some(name) => match cowpoke_mail::ping(name) {
+                Ok(answer) => println!("{name}: {answer}"),
+                Err(e) => fail(e),
+            },
+            None => fail(anyhow::anyhow!("usage: yeehaw cowpoke ping <name>")),
+        },
         Some("tail") => {
             let follow = args.iter().any(|a| a == "--follow" || a == "-f");
             let lines = args
@@ -242,8 +364,9 @@ fn handle_cowpoke_subcommand(args: &[String]) {
             None => println!("no cowpoke"),
         },
         _ => {
-            eprintln!("Usage: yeehaw cowpoke <hire NAME [--harness claude|codex]|start|status|say [--from WHO] [TEXT]|tail --json [--lines N] [--follow]|answer allow|deny|choose CALL PICKS|agent ID|upload NAME BYTES|compact|deliver>");
+            eprintln!("Usage: yeehaw cowpoke <hire NAME [--harness claude|codex]|start|status|say [--from WHO|--to NAME] [TEXT]|tail --json [--lines N] [--follow]|answer allow|deny|choose CALL PICKS|agent ID|upload NAME BYTES|compact|deliver>");
             eprintln!("  say reads TEXT from stdin when none is given. WHO defaults to {}.", cowpoke::OWNER);
+            eprintln!("Mail between cowpokes: yeehaw cowpoke <pair NAME USER@HOST[:PORT]|key|trust KEY --as NAME|untrust NAME|trusted|neighbor add|remove|list|ping NAME>");
             std::process::exit(1);
         }
     }

@@ -331,7 +331,7 @@ fn host_key() -> Result<String> {
     fingerprint(&line)
 }
 
-fn user_name() -> String {
+pub(crate) fn user_name() -> String {
     std::env::var("USER").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| {
         // SAFETY: getpwuid returns a pointer into static storage or null.
         unsafe {
@@ -344,7 +344,7 @@ fn user_name() -> String {
     })
 }
 
-fn authorized_keys_path() -> PathBuf {
+pub(crate) fn authorized_keys_path() -> PathBuf {
     std::env::var_os("YEEHAW_AUTHORIZED_KEYS")
         .map(PathBuf::from)
         .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".ssh/authorized_keys"))
