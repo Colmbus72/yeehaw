@@ -505,6 +505,14 @@ struct SendToSessionParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct SendToCowpokeParams {
+    /// The other cowpoke's name, from list_cowpokes
+    name: String,
+    /// The message, up to 64 KB. It arrives as from your barn's cowpoke
+    text: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct StopSessionParams {
     /// Session id from list_sessions, e.g. "%12"
     id: String,
@@ -1847,6 +1855,25 @@ impl YeehawServer {
         match crate::sessions::stop(&p.id, p.close.unwrap_or(false), p.owner_asked.unwrap_or(false)) {
             Ok(text) => ok_text(&text),
             Err(e) => err_text(&e.to_string()),
+        }
+    }
+
+    // === Cowpoke mail (see cowpoke_mail.rs) ===
+
+    #[tool(description = "The other cowpokes (agents on your owner's other machines) you can message with send_to_cowpoke, and the ones trusted to message you. Their messages arrive wrapped as from=\"cowpoke@<name>\"")]
+    async fn list_cowpokes(&self) -> Result<CallToolResult, McpError> {
+        ok_text(&crate::cowpoke_mail::list_text())
+    }
+
+    #[tool(description = "Send a message to another machine's cowpoke over SSH; it lands in that cowpoke's inbox as from your barn's cowpoke. Names come from list_cowpokes. Returns whether it was delivered or queued there")]
+    async fn send_to_cowpoke(&self, params: Parameters<SendToCowpokeParams>) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let (name, text) = (p.name.clone(), p.text);
+        let sent = tokio::task::spawn_blocking(move || crate::cowpoke_mail::send(&name, &text)).await;
+        match sent {
+            Ok(Ok(answer)) => ok_text(&format!("{}: {answer}", p.name)),
+            Ok(Err(e)) => err_text(&format!("Not sent: {e}")),
+            Err(e) => err_text(&format!("Not sent: {e}")),
         }
     }
 }

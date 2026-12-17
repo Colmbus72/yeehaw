@@ -868,6 +868,9 @@ pub const YEEHAW_MCP_TOOLS: &[&str] = &[
     "mcp__yeehaw__read_session",
     "mcp__yeehaw__send_to_session",
     "mcp__yeehaw__stop_session",
+    // Cowpoke mail (see `cowpoke_mail.rs`)
+    "mcp__yeehaw__list_cowpokes",
+    "mcp__yeehaw__send_to_cowpoke",
 ];
 
 pub(crate) fn mcp_server_path() -> String {

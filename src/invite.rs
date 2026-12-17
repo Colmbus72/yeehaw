@@ -125,22 +125,17 @@ fn display_name(name: &str) -> String {
 }
 
 /// The authorized_keys line for a phone: forced through `yeehaw gate`.
-pub fn authorized_line(exe: &Path, key: &str, name: &str, date: &str) -> String {
-    let sh_quoted = format!("'{}'", exe.display().to_string().replace('\'', r"'\''"));
-    let command = format!("{sh_quoted} gate").replace('\\', r"\\").replace('"', "\\\"");
-    format!("command=\"{command}\",restrict {key} yeehaw-phone:{}:{date}", comment_name(name))
+pub fn authorized_line(exe: &Path, key: &str, name: &str, date: &str) -> Result<String> {
+    let command = crate::authorized_keys::forced_command(exe, "gate")?;
+    Ok(format!("{command},restrict {key} yeehaw-phone:{}:{date}", comment_name(name)))
 }
 
-/// Adds `line` to the file, replacing any line that has the same key.
+/// Adds `line` to the file, replacing any line that has the same key. A file
+/// that can't be read is left alone rather than rewritten with this line only.
 pub fn add_authorized(path: &Path, key: &str, line: &str) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        if !dir.exists() {
-            std::fs::create_dir_all(dir)?;
-            set_mode(dir, 0o700)?;
-        }
-    }
+    let _lock = crate::authorized_keys::Lock::take(path)?;
     let blob = key.split_whitespace().nth(1).unwrap_or(key);
-    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let existing = crate::authorized_keys::read(path)?;
     let mut out: Vec<&str> = existing.lines().filter(|l| !l.split_whitespace().any(|w| w == blob)).collect();
     out.push(line);
     let tmp = path.with_extension("yeehaw-tmp");
@@ -235,7 +230,7 @@ fn handle(mut s: TcpStream, invite: &Invite, keys: &Path, exe: &Path, last_try: 
     };
     let name = display_name(&req.name);
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-    if let Err(e) = add_authorized(keys, &key, &authorized_line(exe, &key, &name, &date)) {
+    if let Err(e) = authorized_line(exe, &key, &name, &date).and_then(|line| add_authorized(keys, &key, &line)) {
         error(&mut s, &format!("{} couldn't save this phone's key: {e}", invite.barn));
         return Step::Rejected;
     }
@@ -331,7 +326,7 @@ fn host_key() -> Result<String> {
     fingerprint(&line)
 }
 
-fn user_name() -> String {
+pub(crate) fn user_name() -> String {
     std::env::var("USER").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| {
         // SAFETY: getpwuid returns a pointer into static storage or null.
         unsafe {
@@ -344,7 +339,7 @@ fn user_name() -> String {
     })
 }
 
-fn authorized_keys_path() -> PathBuf {
+pub(crate) fn authorized_keys_path() -> PathBuf {
     std::env::var_os("YEEHAW_AUTHORIZED_KEYS")
         .map(PathBuf::from)
         .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".ssh/authorized_keys"))
@@ -585,7 +580,7 @@ fn run(o: Options) -> Result<bool> {
     println!("  Waiting for a phone… (open until {closes})");
     let _ = std::io::stdout().flush();
 
-    let exe = std::env::current_exe().context("couldn't find this yeehaw binary")?;
+    let exe = crate::authorized_keys::stable_exe()?;
     match serve(&listener, &invite, &authorized_keys_path(), &exe, until)? {
         Outcome::Joined { name } => {
             println!("\x1b[32m✓\x1b[0m {name} joined {barn}. It can talk to {barn}'s cowpoke.");
@@ -693,11 +688,28 @@ mod tests {
 
     #[test]
     fn the_key_line_forces_the_gate() {
-        let line = authorized_line(Path::new("/Users/alex/.local/bin/yeehaw"), KEY, "Alex's iPhone", "2026-12-14");
+        let line = authorized_line(Path::new("/Users/alex/.local/bin/yeehaw"), KEY, "Alex's iPhone", "2026-12-14").unwrap();
         assert_eq!(line, format!("command=\"'/Users/alex/.local/bin/yeehaw' gate\",restrict {KEY} yeehaw-phone:Alexs-iPhone:2026-12-14"));
-        let odd = authorized_line(Path::new("/Apps/my \"yee\" haw/yeehaw"), KEY, "\n", "d");
+        let odd = authorized_line(Path::new("/Apps/my \"yee\" haw/yeehaw"), KEY, "\n", "d").unwrap();
         assert!(odd.starts_with(r#"command="'/Apps/my \"yee\" haw/yeehaw' gate",restrict "#), "{odd}");
         assert!(odd.ends_with("yeehaw-phone:phone:d"));
+        // As sshd and sh read it, an apostrophe included (once broken).
+        for exe in ["/Users/alex/.local/bin/yeehaw", "/opt/it's here/yeehaw", "/Apps/my \"yee\" haw/yeehaw", "/x/back\\slash/yeehaw"] {
+            let line = authorized_line(Path::new(exe), KEY, "phone", "d").unwrap();
+            assert_eq!(crate::authorized_keys::sshd_argv(&line), [exe, "gate"], "{line}");
+        }
+        assert!(authorized_line(Path::new("/x/a\nb/yeehaw"), KEY, "phone", "d").is_err());
+    }
+
+    #[test]
+    fn a_phone_never_rewrites_a_file_it_cant_read() {
+        let d = scratch("unreadable");
+        let f = d.join("authorized_keys");
+        let latin1 = b"ssh-ed25519 AAAAother caf\xe9\n".to_vec();
+        std::fs::write(&f, &latin1).unwrap();
+        assert!(add_authorized(&f, KEY, &format!("new {KEY} y")).is_err());
+        assert_eq!(std::fs::read(&f).unwrap(), latin1);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     fn scratch(name: &str) -> PathBuf {
