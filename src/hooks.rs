@@ -79,12 +79,13 @@ else
   printf '{"status":"%s","updated":%s}\n' "$STATUS" "$NOW" > "$SIGNAL_FILE"
 fi
 
-# The cowpoke's own turn just ended (or it just started): hand it the next
+# The cowpoke's own turn just ended (Stop, or Codex's Interrupt when the user
+# cut it short) or it just started: hand it the next
 # queued message. YEEHAW_COWPOKE is set only in the cowpoke's window and names
 # the yeehaw binary that launched it. `--later` detaches a delivery that waits
 # a beat, so Claude is back at its prompt before anything is typed and the
 # delivery outlives this hook.
-if [ -n "${YEEHAW_COWPOKE:-}" ] && { [ "$EVENT" = "Stop" ] || [ "$EVENT" = "SessionStart" ]; } \
+if [ -n "${YEEHAW_COWPOKE:-}" ] && { [ "$EVENT" = "Stop" ] || [ "$EVENT" = "SessionStart" ] || [ "$EVENT" = "Interrupt" ]; } \
    && ls "$RANCH_DIR/cowpoke/inbox/"*.msg >/dev/null 2>&1; then
   YEEHAW_HOME="$RANCH_DIR" "$YEEHAW_COWPOKE" cowpoke deliver --later </dev/null >/dev/null 2>&1
 fi
@@ -107,18 +108,19 @@ printf '%s}\n' "$LINE" >> "$EVENTS_DIR/$(date +%Y-%m-%d).jsonl"
 # YEEHAW_SESSION_MAIL is set only in those windows and names the yeehaw binary
 # that opened them. When one reports in or ends a turn with mail queued, it
 # gets the next message. Otherwise, when its turn ends or it hits a permission
-# prompt, the cowpoke is told (once). Both detach: Claude kills a hook's
+# prompt (Claude's Notification, Codex's PermissionRequest), the cowpoke is
+# told (once). Both detach: Claude kills a hook's
 # children, and the session must be back at its prompt first. Last in the
 # script so the event above is already in the log.
 if [ -n "${YEEHAW_SESSION_MAIL:-}" ]; then
   SESSION_MAIL_DIR="$RANCH_DIR/session-mail/${PANE_ID//[^a-zA-Z0-9]/_}"
   SESSION_NOTICE=""
-  if { [ "$EVENT" = "Stop" ] || [ "$EVENT" = "SessionStart" ]; } \
+  if { [ "$EVENT" = "Stop" ] || [ "$EVENT" = "SessionStart" ] || [ "$EVENT" = "Interrupt" ]; } \
      && ls "$SESSION_MAIL_DIR/"*.msg >/dev/null 2>&1; then
     YEEHAW_HOME="$RANCH_DIR" "$YEEHAW_SESSION_MAIL" session deliver --pane "$PANE_ID" --later </dev/null >/dev/null 2>&1
   elif [ "$EVENT" = "Stop" ]; then
     SESSION_NOTICE="Stop"
-  elif [ "$EVENT" = "Notification" ] && [ "$STATUS" = "needs" ]; then
+  elif { [ "$EVENT" = "Notification" ] || [ "$EVENT" = "PermissionRequest" ]; } && [ "$STATUS" = "needs" ]; then
     SESSION_NOTICE="Permission"
   fi
   if [ -n "$SESSION_NOTICE" ]; then
@@ -782,6 +784,9 @@ mod tests {
 
             run("Stop", true);
             assert!(wait(), "the cowpoke's Stop hook should deliver");
+            let _ = std::fs::remove_file(&marker);
+            run("Interrupt", true);
+            assert!(wait(), "a Codex turn cut short delivers too");
             let got = std::fs::read_to_string(&marker).unwrap();
             assert_eq!(got.trim(), format!("cowpoke deliver --later {}", dir.display()));
         });
@@ -821,6 +826,11 @@ mod tests {
             assert_eq!(run("needs", "Notification", false), "");
             assert_eq!(run("waiting", "Stop", true), format!("session notify --pane %9 --event Stop --later {d}"));
             assert_eq!(run("needs", "Notification", true), format!("session notify --pane %9 --event Permission --later {d}"));
+            assert_eq!(
+                run("needs", "PermissionRequest", true),
+                format!("session notify --pane %9 --event Permission --later {d}"),
+                "Codex's approval prompt is a permission prompt too",
+            );
             assert_eq!(run("waiting", "Notification", true), "", "an idle reminder is no news");
             assert_eq!(run("working", "UserPromptSubmit", true), "");
             assert_eq!(run("waiting", "SessionStart", true), "", "nothing queued, nothing to hand over");
@@ -830,6 +840,11 @@ mod tests {
             std::fs::write(mail.join("1-1.msg"), "run the tests").unwrap();
             assert_eq!(run("waiting", "SessionStart", true), format!("session deliver --pane %9 --later {d}"));
             assert_eq!(run("waiting", "Stop", true), format!("session deliver --pane %9 --later {d}"), "mail first; no notice yet");
+            assert_eq!(
+                run("waiting", "Interrupt", true),
+                format!("session deliver --pane %9 --later {d}"),
+                "a Codex turn cut short takes its mail too",
+            );
             assert_eq!(run("waiting", "Stop", false), "");
         });
     }

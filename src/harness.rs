@@ -10,7 +10,7 @@
 //! server, its status hooks and a short project context; signing in (`codex
 //! login`) and model defaults stay with the CLI's own config.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result};
@@ -18,14 +18,24 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::tmux::single_quote;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Harness {
+    #[default]
     Claude,
     Codex,
 }
 
 impl Harness {
+    pub fn is_claude(&self) -> bool {
+        *self == Harness::Claude
+    }
+
+    /// The harness named `s` (`claude`, `Codex`), for typed input.
+    pub fn parse(s: &str) -> Option<Harness> {
+        Harness::ALL.into_iter().find(|h| h.name().eq_ignore_ascii_case(s.trim()))
+    }
+
     /// Every harness, in the order the Harnesses page lists them.
     pub const ALL: [Harness; 2] = [Harness::Claude, Harness::Codex];
 
@@ -196,6 +206,16 @@ pub fn key_for(keys: &[HarnessKey], harness: Harness) -> Option<&HarnessKey> {
     keys.iter().find(|k| k.harness == harness)
 }
 
+/// The model config.yaml sets for `harness`, if any.
+pub fn configured_model(harness: Harness) -> Option<String> {
+    crate::config::load_config()
+        .harnesses
+        .into_iter()
+        .find(|b| b.harness == harness)
+        .and_then(|b| b.model)
+        .filter(|m| !m.trim().is_empty())
+}
+
 /// The harness a key press on an agent row starts, if any.
 pub fn harness_for(keys: &[HarnessKey], key: char) -> Option<Harness> {
     keys.iter().find(|k| k.key == key).map(|k| k.harness)
@@ -223,7 +243,7 @@ pub fn row_actions(keys: &[HarnessKey]) -> Vec<crate::components::list::RowActio
 /// Yeehaw owns that one file and nothing else under `$CODEX_HOME`.
 pub const CODEX_PROFILE: &str = "yeehaw";
 
-fn codex_home() -> PathBuf {
+pub(crate) fn codex_home() -> PathBuf {
     match std::env::var("CODEX_HOME") {
         Ok(h) if !h.trim().is_empty() => PathBuf::from(h),
         _ => dirs::home_dir().unwrap_or_default().join(".codex"),
@@ -281,7 +301,11 @@ pub(crate) fn toml_string(s: &str) -> String {
 
 /// The profile's text: the yeehaw MCP server, its tools auto-approved (what
 /// `--allowedTools` does for Claude), and one hook per entry of `hooks`.
-pub(crate) fn codex_profile_toml(mcp_command: &str, hooks: &[(&str, String)]) -> String {
+///
+/// The server is given `YEEHAW_HOME` explicitly: Codex starts MCP servers with
+/// a cleaned environment, so a ranch other than `~/.yeehaw` would otherwise be
+/// lost on the way and the tools would read the default one.
+pub(crate) fn codex_profile_toml(mcp_command: &str, ranch: &str, hooks: &[(&str, String)]) -> String {
     let mut s = String::from(
         "# Written by Yeehaw before every Codex session it starts, and\n\
          # overwritten each time. Your own settings belong in config.toml.\n\n",
@@ -290,6 +314,7 @@ pub(crate) fn codex_profile_toml(mcp_command: &str, hooks: &[(&str, String)]) ->
     s.push_str(&format!("command = {}\n", toml_string(mcp_command)));
     s.push_str("args = [\"mcp-server\"]\n");
     s.push_str("default_tools_approval_mode = \"approve\"\n");
+    s.push_str(&format!("env = {{ YEEHAW_HOME = {} }}\n", toml_string(ranch)));
     for (event, command) in hooks {
         s.push_str(&format!("\n[[hooks.{event}]]\n[[hooks.{event}.hooks]]\n"));
         s.push_str("type = \"command\"\n");
@@ -306,7 +331,8 @@ fn write_codex_profile() -> Result<()> {
         .iter()
         .map(|(event, status)| (*event, crate::hooks::hook_command_line(status, event)))
         .collect();
-    let toml = codex_profile_toml(&crate::tmux::mcp_server_path(), &hooks);
+    let ranch = crate::config::yeehaw_dir().to_string_lossy().to_string();
+    let toml = codex_profile_toml(&crate::tmux::mcp_server_path(), &ranch, &hooks);
     let path = codex_profile_path();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("couldn't create {}", dir.display()))?;
@@ -328,7 +354,10 @@ fn write_codex_profile() -> Result<()> {
 /// own instructions rather than replacing them. `-c` is the only way to set it
 /// per session; the profile is shared by every session, so it cannot hold one
 /// session's project.
-pub(crate) fn compose_codex_command(model: Option<&str>, context: &str) -> String {
+///
+/// With `spill`, a long context is passed through a file there (see
+/// [`shell_arg`]) instead of inline.
+pub(crate) fn compose_codex_command(model: Option<&str>, context: &str, spill: Option<&Path>) -> Result<String> {
     let mut parts: Vec<String> = vec![
         "codex".into(),
         "-p".into(),
@@ -341,15 +370,58 @@ pub(crate) fn compose_codex_command(model: Option<&str>, context: &str) -> Strin
     }
     if !context.is_empty() {
         parts.push("-c".into());
-        parts.push(single_quote(&format!("developer_instructions={}", toml_string(context))));
+        parts.push(shell_arg(&format!("developer_instructions={}", toml_string(context)), spill)?);
     }
-    parts.join(" ")
+    Ok(parts.join(" "))
+}
+
+/// `cmd` (a Codex command line) with `prompt` as its first message: after
+/// `--`, so a prompt that starts with `-` is still a prompt, not a flag. A
+/// long one goes through a file in `spill`, as in [`shell_arg`].
+pub(crate) fn with_initial_prompt(cmd: &str, prompt: Option<&str>, spill: Option<&Path>) -> Result<String> {
+    Ok(match prompt.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => format!("{cmd} -- {}", shell_arg(p, spill)?),
+        None => cmd.to_string(),
+    })
+}
+
+/// Longest value put on a tmux command line as it is.
+///
+/// tmux refuses a `new-window` command much past 16KB ("command too long"),
+/// and a project context plus a task prompt can pass that.
+pub(crate) const INLINE_MAX: usize = 4096;
+
+/// `value` as one shell word for a window command. Short values are quoted
+/// inline. A longer one, given a `spill` folder, is written to a private file
+/// there and read back by the shell that runs the command:
+/// `"$(cat 'f' && rm -f 'f')"`, which is the value byte for byte (bar
+/// trailing newlines) and leaves no file behind once read.
+pub(crate) fn shell_arg(value: &str, spill: Option<&Path>) -> Result<String> {
+    let Some(dir) = spill.filter(|_| value.len() > INLINE_MAX) else { return Ok(single_quote(value)) };
+    std::fs::create_dir_all(dir).with_context(|| format!("couldn't create {}", dir.display()))?;
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = dir.join(format!("arg-{nanos}-{}-{seq}.txt", std::process::id()));
+    crate::store::write_atomic_with_mode(&path, value.as_bytes(), 0o600)?;
+    let f = single_quote(&path.to_string_lossy());
+    Ok(format!("\"$(cat {f} && rm -f {f})\""))
+}
+
+/// Where [`shell_arg`] puts long values: a private folder in the ranch.
+pub(crate) fn spill_dir() -> PathBuf {
+    crate::config::yeehaw_dir().join("tmp")
 }
 
 /// Write the profile, then return the command that uses it.
 pub fn codex_session_command(model: Option<&str>, context: &str) -> Result<String> {
     write_codex_profile()?;
-    Ok(compose_codex_command(model, context))
+    compose_codex_command(model, context, Some(&spill_dir()))
 }
 
 #[cfg(test)]
@@ -440,13 +512,14 @@ mod tests {
             .iter()
             .map(|(e, s)| (*e, format!("'/Users/o'\\''brien/my ranch/bin/claude-hook' {s} '/r' {e}")))
             .collect();
-        let text = codex_profile_toml("/opt/example/bin/yeehaw", &hooks);
+        let text = codex_profile_toml("/opt/example/bin/yeehaw", "/srv/example ranch", &hooks);
         let doc: toml::Table = toml::from_str(&text).unwrap_or_else(|e| panic!("{text}\n{e}"));
 
         let server = &doc["mcp_servers"]["yeehaw"];
         assert_eq!(server["command"].as_str(), Some("/opt/example/bin/yeehaw"));
         assert_eq!(server["args"].as_array().unwrap()[0].as_str(), Some("mcp-server"));
         assert_eq!(server["default_tools_approval_mode"].as_str(), Some("approve"));
+        assert_eq!(server["env"]["YEEHAW_HOME"].as_str(), Some("/srv/example ranch"), "the server keeps this ranch");
 
         for (event, command) in &hooks {
             let entry = &doc["hooks"][*event].as_array().unwrap()[0];
@@ -487,7 +560,7 @@ mod tests {
     #[test]
     fn the_codex_command_reaches_codex_as_intact_arguments() {
         let ctx = "Project: it's \"api\"\nSummary: $(id) `id` \\ back\n  - Wiki";
-        let argv = sh_argv(&compose_codex_command(Some("example-model"), ctx));
+        let argv = sh_argv(&compose_codex_command(Some("example-model"), ctx, None).unwrap());
         assert_eq!(&argv[..5], ["-p", "yeehaw", "--dangerously-bypass-hook-trust", "-m", "example-model"]);
         assert_eq!(argv[5], "-c");
         assert_eq!(argv.len(), 7, "{argv:?}");
@@ -496,10 +569,53 @@ mod tests {
         assert_eq!(parsed["v"].as_str(), Some(ctx));
     }
 
+    /// A started session's first prompt rides on the command line, after
+    /// `--`, so one that starts with a dash or holds quotes stays one prompt.
+    #[test]
+    fn an_initial_prompt_reaches_codex_as_its_last_argument() {
+        let base = compose_codex_command(None, "", None).unwrap();
+        for prompt in ["run the tests", "--help me with it's \"quotes\"\nand lines"] {
+            let argv = sh_argv(&with_initial_prompt(&base, Some(prompt), None).unwrap());
+            assert_eq!(&argv[argv.len() - 2..], ["--", prompt]);
+        }
+        assert_eq!(with_initial_prompt(&base, Some("  "), None).unwrap(), base, "a blank prompt adds nothing");
+        assert_eq!(with_initial_prompt(&base, None, None).unwrap(), base);
+    }
+
+    /// tmux refuses a window command past about 16KB. A long context and
+    /// prompt go through files, which the window's shell reads back intact
+    /// and removes; the command itself stays short.
+    #[test]
+    fn a_long_context_and_prompt_travel_by_file_and_arrive_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spill = tmp.path().join("tmp");
+        let ctx = format!("Project: it's \"api\"\n{}", "- a wiki section $(id) `id`\n".repeat(800));
+        let prompt = format!("--{}and done", "do the thing, carefully; ".repeat(900));
+        assert!(ctx.len() > 16 * 1024 && prompt.len() > 16 * 1024);
+
+        let cmd = compose_codex_command(None, &ctx, Some(&spill)).unwrap();
+        let cmd = with_initial_prompt(&cmd, Some(&prompt), Some(&spill)).unwrap();
+        assert!(cmd.len() < 1024, "the command stays short: {} bytes", cmd.len());
+        use std::os::unix::fs::PermissionsExt;
+        for f in std::fs::read_dir(&spill).unwrap().flatten() {
+            assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600, "private to the user");
+        }
+
+        let argv = sh_argv(&cmd);
+        assert_eq!(&argv[argv.len() - 2..], ["--", prompt.as_str()]);
+        let value = argv[argv.len() - 3].strip_prefix("developer_instructions=").expect("the context");
+        let parsed: toml::Table = toml::from_str(&format!("v = {}", value)).unwrap();
+        assert_eq!(parsed["v"].as_str(), Some(ctx.as_str()));
+        assert_eq!(std::fs::read_dir(&spill).unwrap().count(), 0, "read once, then gone");
+
+        // Short values stay inline, with no file at all.
+        assert_eq!(shell_arg("short", Some(&spill)).unwrap(), "'short'");
+    }
+
     #[test]
     fn with_no_model_or_context_codex_gets_only_the_profile() {
         assert_eq!(
-            sh_argv(&compose_codex_command(None, "")),
+            sh_argv(&compose_codex_command(None, "", None).unwrap()),
             vec!["-p", "yeehaw", "--dangerously-bypass-hook-trust"],
         );
     }

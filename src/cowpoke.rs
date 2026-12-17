@@ -1,4 +1,5 @@
-//! The cowpoke: this barn's own long-running Claude session.
+//! The cowpoke: this barn's own long-running agent session, on Claude Code
+//! or, once it is set up on the Harnesses page, Codex.
 //!
 //! One per barn, off until hired. Yeehaw's part is small: remember its name,
 //! give it a folder and a brief, start the session (resuming the last
@@ -11,6 +12,7 @@ use std::process::Command;
 use anyhow::{Context, Result};
 
 use crate::config;
+use crate::harness::{self, Harness};
 use crate::tmux::{self, TmuxWindow};
 use crate::types::CowpokeConfig;
 
@@ -32,27 +34,54 @@ pub fn find_window(windows: &[TmuxWindow]) -> Option<&TmuxWindow> {
     windows.iter().find(|w| w.window_type == WINDOW_TYPE)
 }
 
-/// Hire a cowpoke: save its name, lay out its folder, start it.
-pub fn hire(name: &str) -> Result<u32> {
+/// Hire a cowpoke: save its name and harness, lay out its folder, start it.
+/// Refused, with nothing saved, when the harness's CLI isn't installed here.
+pub fn hire(name: &str, harness: Harness) -> Result<u32> {
     let name = name.trim();
     anyhow::ensure!(!name.is_empty(), "a cowpoke needs a name");
+    require_installed(harness, harness::is_offered)?;
     let mut cfg = config::load_config();
-    cfg.cowpoke = Some(CowpokeConfig { name: name.to_string() });
+    let cowpoke = CowpokeConfig { name: name.to_string(), harness };
+    cfg.cowpoke = Some(cowpoke.clone());
     config::save_config(&cfg)?;
     ensure_compact_worm()?;
-    start(name)
+    start(&cowpoke)
+}
+
+/// The harness the hired cowpoke runs on: Claude for one hired before
+/// harnesses existed, or with none hired.
+pub fn running_harness() -> Harness {
+    hired().map(|c| c.harness).unwrap_or_default()
+}
+
+/// A cowpoke runs on the harness it was hired on or not at all: no quiet
+/// switch to another CLI, which would also be another conversation.
+pub(crate) fn require_installed(harness: Harness, offered: impl Fn(Harness) -> bool) -> Result<()> {
+    anyhow::ensure!(
+        offered(harness),
+        "this cowpoke runs on {}, and `{}` isn't installed on this machine",
+        harness.label(),
+        harness.binary()
+    );
+    Ok(())
 }
 
 /// Start the cowpoke's session unless it is already running. Returns its
 /// window index either way. Never moves the tmux client.
-pub fn start(name: &str) -> Result<u32> {
+pub fn start(cowpoke: &CowpokeConfig) -> Result<u32> {
     if let Some(w) = find_window(&tmux::list_yeehaw_windows()) {
         return Ok(w.index);
     }
+    let harness = cowpoke.harness;
+    require_installed(harness, harness::is_offered)?;
+    let name = cowpoke.name.as_str();
     let dir = dir();
     ensure_files(&dir, name)?;
     let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap_or_default();
-    let resume = has_conversation(&dir);
+    let resume = match harness {
+        Harness::Claude => has_conversation(&dir),
+        Harness::Codex => codex_conversation(&dir).is_some(),
+    };
     let seen_file = dir.join(BRIEF_SEEN);
     let seen = std::fs::read_to_string(&seen_file).ok();
     if let Some(note) = brief_note(seen.as_deref(), &brief, resume) {
@@ -60,7 +89,17 @@ pub fn start(name: &str) -> Result<u32> {
         queue(&note, false)?;
     }
     crate::store::write_atomic(&seen_file, &brief)?;
-    let cmd = command(&tmux::claude_base_command(), &brief, resume);
+    let model = harness::configured_model(harness);
+    let cmd = match harness {
+        Harness::Claude => {
+            let mut base = tmux::claude_base_command();
+            if let Some(m) = &model {
+                base.push_str(&format!(" --model {}", tmux::single_quote(m)));
+            }
+            command(&base, &brief, resume)
+        }
+        Harness::Codex => codex_command(&harness::codex_session_command(model.as_deref(), &brief)?, resume),
+    };
 
     let out = Command::new("tmux")
         .args([
@@ -80,7 +119,7 @@ pub fn start(name: &str) -> Result<u32> {
 
 /// Start it if hired and not running. For the TUI's start-up and the CLI.
 pub fn ensure_running() -> Option<Result<u32>> {
-    hired().map(|c| start(&c.name))
+    hired().map(|c| start(&c))
 }
 
 fn window_name(name: &str) -> String {
@@ -112,6 +151,27 @@ fn brief_note(seen: Option<&str>, brief: &str, resume: bool) -> Option<String> {
         "Yeehaw here: your brief has changed since this conversation began. It replaces anything earlier in this conversation that disagrees with it, including what you concluded from the old one. The brief now reads:\n\n{}",
         brief.trim()
     ))
+}
+
+/// The Codex counterpart of [`command`]. `base` is
+/// `harness::codex_session_command`'s: the yeehaw profile, with the brief as
+/// `developer_instructions`.
+///
+/// Resuming is `codex resume --last`, which picks the newest session recorded
+/// for the working directory: the cowpoke's folder, so its own conversation.
+/// `check_for_update_on_startup=false` because Codex can open on an "update
+/// now?" menu, and a cowpoke restarted with nobody watching would sit there,
+/// taking no mail, until someone answered it.
+fn codex_command(base: &str, resume: bool) -> String {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "yeehaw".into());
+    let base = if resume { base.replacen("codex ", "codex resume --last ", 1) } else { base.to_string() };
+    format!(
+        "YEEHAW_COWPOKE={} {} -c check_for_update_on_startup=false",
+        tmux::single_quote(&exe),
+        base,
+    )
 }
 
 fn command(base: &str, brief: &str, resume: bool) -> String {
@@ -167,6 +227,69 @@ pub fn conversation_folder(projects: &Path, dir: &Path) -> Option<PathBuf> {
         .flatten()
         .find(|e| e.path().is_dir() && loose(&e.file_name().to_string_lossy()) == want)
         .map(|e| e.path())
+}
+
+/// A Codex conversation recorded for a folder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodexSession {
+    /// The rollout file Codex writes the conversation to.
+    pub path: PathBuf,
+}
+
+/// The cowpoke's Codex conversation, if it has had one.
+pub fn codex_conversation(dir: &Path) -> Option<CodexSession> {
+    codex_conversation_in(&harness::codex_home().join("sessions"), dir)
+}
+
+/// The newest interactive Codex session whose working directory was `dir`.
+///
+/// Codex writes each session to `sessions/YYYY/MM/DD/rollout-…-<id>.jsonl`,
+/// and the file's first record is a `session_meta` carrying the session's
+/// `id` and `cwd`. A resumed session goes on appending to its original file,
+/// so the newest file by modification time is the one being written now.
+/// Sessions from `codex exec` are skipped: `codex resume --last` does not
+/// pick them either.
+pub(crate) fn codex_conversation_in(sessions: &Path, dir: &Path) -> Option<CodexSession> {
+    let want: Vec<String> = std::iter::once(dir.to_path_buf())
+        .chain(dir.canonicalize().ok())
+        .map(|p| p.to_string_lossy().trim_end_matches('/').to_string())
+        .collect();
+    let mut files = Vec::new();
+    collect_rollouts(sessions, 3, &mut files);
+    files.sort_by_key(|(_, mtime)| std::cmp::Reverse(*mtime));
+    files.into_iter().find_map(|(path, _)| {
+        let meta = first_record(&path)?;
+        let p = &meta["payload"];
+        let cwd = p["cwd"].as_str()?.trim_end_matches('/');
+        let ok = meta["type"] == "session_meta" && want.iter().any(|w| w == cwd) && p["source"] != "exec";
+        ok.then_some(CodexSession { path })
+    })
+}
+
+fn collect_rollouts(dir: &Path, depth: u32, out: &mut Vec<(PathBuf, std::time::SystemTime)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let path = e.path();
+        if depth > 0 && path.is_dir() {
+            collect_rollouts(&path, depth - 1, out);
+        } else if path.extension().is_some_and(|x| x == "jsonl")
+            && e.file_name().to_string_lossy().starts_with("rollout-")
+        {
+            if let Ok(m) = e.metadata().and_then(|m| m.modified()) {
+                out.push((path, m));
+            }
+        }
+    }
+}
+
+/// The first line of a rollout, parsed. Read with a cap: the line carries
+/// Codex's whole base instructions, tens of KB, but never megabytes.
+fn first_record(path: &Path) -> Option<serde_json::Value> {
+    use std::io::{BufRead, Read};
+    let file = std::fs::File::open(path).ok()?;
+    let mut line = Vec::new();
+    std::io::BufReader::new(file.take(1024 * 1024)).read_until(b'\n', &mut line).ok()?;
+    serde_json::from_slice(&line).ok()
 }
 
 /// Lay out the cowpoke's folder. Existing files are never overwritten: the
@@ -419,6 +542,9 @@ pub fn deliver() -> Result<Delivery> {
     };
     let windows = tmux::list_yeehaw_windows();
     let Some(w) = find_window(&windows) else { return Ok(Delivery::Queued("the cowpoke is asleep".into())) };
+    if running_harness() == Harness::Codex {
+        return deliver_codex(&w.pane_id);
+    }
     use crate::signals::SessionStatus::*;
     match crate::signals::read_signal_any_age(&w.pane_id).map(|s| s.status) {
         Some(Waiting) | Some(Idle) => {}
@@ -433,19 +559,104 @@ pub fn deliver() -> Result<Delivery> {
     }
     // Pending was read before the lock; another sender may have taken it.
     let Ok(body) = std::fs::read_to_string(&next) else { return Ok(Delivery::Empty) };
-    let raw = next.file_name().is_some_and(|n| n.to_string_lossy().starts_with(RAW_PREFIX));
-    let before = crate::signals::read_signal_any_age(&w.pane_id).map(|s| s.updated).unwrap_or(0);
-    type_into(&w.pane_id, &body, raw)?;
-    // Sent means the box emptied. If the Enter was lost, press it once more.
-    // Not confirmed: the message stays queued rather than being dropped.
-    if !submitted(&w.pane_id, before) {
-        let _ = Command::new("tmux").args(["send-keys", "-t", &w.pane_id, "Enter"]).output();
-        if !submitted(&w.pane_id, before) {
-            return Ok(Delivery::Queued("couldn't confirm the cowpoke took it; it stays queued".into()));
-        }
+    let raw = is_raw(&next);
+    if let Some(reason) = type_and_confirm(&w.pane_id, &body, raw, typed_in_box)? {
+        return Ok(Delivery::Queued(reason));
     }
     let _ = std::fs::remove_file(&next);
     Ok(Delivery::Delivered)
+}
+
+/// A command (`/compact`) to type as it is, rather than a message to paste.
+fn is_raw(msg: &Path) -> bool {
+    msg.file_name().is_some_and(|n| n.to_string_lossy().starts_with(RAW_PREFIX))
+}
+
+/// Type `body` into the pane and press Enter, then make sure it went in.
+/// `None` once it did; otherwise why it stays queued.
+fn type_and_confirm(pane: &str, body: &str, raw: bool, read_box: fn(&str) -> Option<String>) -> Result<Option<String>> {
+    let before = crate::signals::read_signal_any_age(pane).map(|s| s.updated).unwrap_or(0);
+    type_into(pane, body, raw)?;
+    // Sent means the box emptied. If the Enter was lost, press it once more.
+    // Not confirmed: the message stays queued rather than being dropped.
+    if !submitted(pane, before, read_box) {
+        let _ = Command::new("tmux").args(["send-keys", "-t", pane, "Enter"]).output();
+        if !submitted(pane, before, read_box) {
+            return Ok(Some("couldn't confirm the cowpoke took it; it stays queued".into()));
+        }
+    }
+    Ok(None)
+}
+
+/// Codex's side of [`deliver`]: the same rule as Claude's, typed in only
+/// while the session sits at an empty prompt, one message per turn, the rest
+/// following from its hooks (Stop, SessionStart, and Interrupt, which ends a
+/// Codex turn the user cut short).
+///
+/// Not `codex queue`. That hands a message to the running session for after
+/// its current turn, but a turn that is interrupted, or whose approval is
+/// denied, leaves everything queued there until someone types in the box, and
+/// queued items show nowhere, the phone's tail included. A message that
+/// stays in our inbox until it is typed is one that can't vanish.
+fn deliver_codex(pane: &str) -> Result<Delivery> {
+    let Some(next) = pending().into_iter().next() else { return Ok(Delivery::Empty) };
+    // Another sender may have taken it since the list was read.
+    let Ok(body) = std::fs::read_to_string(&next) else { return Ok(Delivery::Empty) };
+    match type_into_codex(pane, &body, is_raw(&next))? {
+        None => {
+            let _ = std::fs::remove_file(&next);
+            Ok(Delivery::Delivered)
+        }
+        Some(why) => Ok(Delivery::Queued(format!("{why}; it gets this when its turn ends"))),
+    }
+}
+
+/// Type into Codex's input box, only while the session sits at an empty one.
+///
+/// No signal at all is allowed here, unlike for Claude: Codex runs its
+/// `SessionStart` hook at the first turn, not at startup, so a fresh session
+/// reports nothing until something is typed into it.
+/// Shared with `crate::sessions`, so its reasons name no one in particular.
+pub(crate) fn type_into_codex(pane: &str, body: &str, raw: bool) -> Result<Option<String>> {
+    use crate::signals::SessionStatus::*;
+    match crate::signals::read_signal_any_age(pane).map(|s| s.status) {
+        None | Some(Waiting) | Some(Idle) => {}
+        Some(Needs) => return Ok(Some("it's waiting on a permission prompt".into())),
+        Some(_) => return Ok(Some("it's busy with a turn".into())),
+    }
+    match capture_screen(pane).and_then(|s| typed_in_codex_box(&s)) {
+        Some(t) if t.is_empty() => {}
+        Some(_) => return Ok(Some("something is typed in its box".into())),
+        None => return Ok(Some("its input box isn't on screen yet".into())),
+    }
+    // Codex's `/compact` takes no instructions; the rest of the line would be
+    // a prompt of its own.
+    let text = if raw { body.split_whitespace().next().unwrap_or_default() } else { body };
+    type_and_confirm(pane, text, raw, typed_in_codex_box)
+}
+
+/// What is typed in Codex's input box: from the last line starting `›` to
+/// the blank line under it. The dim placeholder ("Ask Codex to do
+/// anything") is not typing. `None` when the last `›` is the cursor of a
+/// numbered menu (an approval, an update prompt) rather than the box.
+pub fn typed_in_codex_box(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let at = lines.iter().rposition(|l| strip_sgr(l, true).trim_start().starts_with('›'))?;
+    let shown = strip_sgr(lines[at], true);
+    let shown = shown.trim_start().strip_prefix('›')?.trim_start();
+    if shown.split_once(". ").is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    let first = strip_sgr(lines[at], false);
+    let mut parts = vec![first.trim_start().strip_prefix('›')?.trim().to_string()];
+    for l in &lines[at + 1..] {
+        let t = strip_sgr(l, false);
+        if t.trim().is_empty() {
+            break;
+        }
+        parts.push(t.trim().to_string());
+    }
+    Some(parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n"))
 }
 
 /// The pane's screen with its colours, so dim placeholder text can be told apart.
@@ -517,9 +728,9 @@ fn strip_sgr(line: &str, keep_dim: bool) -> String {
 /// Whether the message went in: the box emptied. Where no box can be read
 /// (a Claude that draws it differently), the hook's signal moving on is the
 /// best there is.
-pub(crate) fn submitted(pane: &str, before: u64) -> bool {
+pub(crate) fn submitted(pane: &str, before: u64, read_box: fn(&str) -> Option<String>) -> bool {
     for _ in 0..20 {
-        match capture_screen(pane).and_then(|s| typed_in_box(&s)) {
+        match capture_screen(pane).and_then(|s| read_box(&s)) {
             Some(typed) => {
                 if typed.is_empty() {
                     return true;
@@ -772,10 +983,10 @@ mod tests {
         crate::testing::with_temp_ranch(|_| {
             assert!(hired().is_none());
             let mut cfg = config::load_config();
-            cfg.cowpoke = Some(CowpokeConfig { name: "  ".into() });
+            cfg.cowpoke = Some(CowpokeConfig { name: "  ".into(), harness: Harness::Claude });
             config::save_config(&cfg).unwrap();
             assert!(hired().is_none(), "a blank name is not a hire");
-            cfg.cowpoke = Some(CowpokeConfig { name: "Dusty".into() });
+            cfg.cowpoke = Some(CowpokeConfig { name: "Dusty".into(), harness: Harness::Claude });
             config::save_config(&cfg).unwrap();
             assert_eq!(hired().unwrap().name, "Dusty");
         });
@@ -894,5 +1105,133 @@ mod tests {
             ensure_files(&d, "Dusty").unwrap();
             assert_eq!(std::fs::read_to_string(d.join("brief.md")).unwrap(), edited);
         });
+    }
+
+    // ----- Codex -----
+
+    #[test]
+    fn a_cowpoke_whose_cli_is_missing_is_refused_not_switched() {
+        assert!(require_installed(Harness::Codex, |_| true).is_ok());
+        let err = require_installed(Harness::Codex, |h| h == Harness::Claude).unwrap_err().to_string();
+        assert_eq!(err, "this cowpoke runs on Codex, and `codex` isn't installed on this machine");
+        assert!(require_installed(Harness::Claude, |_| false).is_err());
+    }
+
+    /// Nothing is saved for a hire that can't start: no half-hired cowpoke
+    /// on a harness this machine doesn't have.
+    #[test]
+    fn hiring_on_a_missing_cli_saves_nothing() {
+        crate::testing::with_temp_ranch(|_| {
+            if harness::is_installed(Harness::Codex) {
+                return; // Only meaningful where codex is absent.
+            }
+            assert!(hire("Dusty", Harness::Codex).is_err());
+            assert!(hired().is_none());
+        });
+    }
+
+    /// Split a window command the way tmux's shell will.
+    fn sh_words(cmd: &str) -> Vec<String> {
+        let out = Command::new("sh")
+            .args(["-c", &format!("set -- {}; printf '%s\\0' \"$@\"", cmd)])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).split('\0').filter(|s| !s.is_empty()).map(String::from).collect()
+    }
+
+    #[test]
+    fn a_codex_cowpoke_resumes_its_last_session_and_skips_the_update_menu() {
+        let base = harness::compose_codex_command(None, "it's the brief", None).unwrap();
+        let fresh = sh_words(&codex_command(&base, false));
+        assert!(fresh[0].starts_with("YEEHAW_COWPOKE="), "{fresh:?}");
+        assert_eq!(fresh[1], "codex");
+        assert_eq!(fresh[2], "-p", "a fresh session is plain codex: {fresh:?}");
+        assert_eq!(&fresh[fresh.len() - 2..], ["-c", "check_for_update_on_startup=false"]);
+        assert!(fresh.iter().any(|w| w == "developer_instructions=\"it's the brief\""), "{fresh:?}");
+
+        let resumed = sh_words(&codex_command(&base, true));
+        assert_eq!(&resumed[1..4], ["codex", "resume", "--last"]);
+        assert_eq!(resumed[4], "-p");
+    }
+
+    /// Write a rollout whose first record names `cwd`, modified at `age`
+    /// seconds before now.
+    fn rollout(sessions: &Path, day: &str, id: &str, cwd: &str, source: &str, age: u64) -> PathBuf {
+        let dir = sessions.join(day);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("rollout-2026-01-01T00-00-00-{id}.jsonl"));
+        let meta = serde_json::json!({"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta",
+            "payload":{"id":id,"session_id":id,"cwd":cwd,"originator":"codex-tui","source":source,
+            "base_instructions":{"text":"long ".repeat(5000)}}});
+        std::fs::write(&path, format!("{meta}\n{{\"type\":\"event_msg\"}}\n")).unwrap();
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();
+        path
+    }
+
+    /// The cowpoke's conversation is the newest interactive session recorded
+    /// for its folder: not another folder's, not a `codex exec` run there.
+    #[test]
+    fn the_codex_conversation_is_the_newest_interactive_one_for_the_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().join("sessions");
+        let home = tmp.path().join("ranch/cowpoke");
+        std::fs::create_dir_all(&home).unwrap();
+        let cwd = home.canonicalize().unwrap().to_string_lossy().to_string();
+
+        assert_eq!(codex_conversation_in(&sessions, &home), None, "no sessions at all");
+
+        rollout(&sessions, "2026/01/01", "old-one", &cwd, "cli", 300);
+        let mine = rollout(&sessions, "2026/01/02", "mine", &cwd, "cli", 100);
+        rollout(&sessions, "2026/01/03", "elsewhere", "/srv/example", "cli", 10);
+        rollout(&sessions, "2026/01/03", "an-exec-run", &cwd, "exec", 5);
+
+        let found = codex_conversation_in(&sessions, &home).expect("the cowpoke's session");
+        assert_eq!(found, CodexSession { path: mine });
+    }
+
+    // Captures (tmux capture-pane -p -e) of Codex's input box.
+    fn codex_screen(box_line: &str) -> String {
+        format!(
+            "\x1b[1m›\x1b[0m an earlier message\n• a reply\n\n{box_line}\n\n  \x1b[38;2;246;226;183mexample-model\x1b[39m · /tmp/example\n  \x1b[1m?\x1b[0m for shortcuts\n"
+        )
+    }
+
+    #[test]
+    fn codex_box_placeholder_is_empty_and_typing_is_seen() {
+        let placeholder = codex_screen("\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m");
+        assert_eq!(typed_in_codex_box(&placeholder), Some(String::new()));
+        let typed = codex_screen("\x1b[1m›\x1b[0m first line\n  second line");
+        assert_eq!(typed_in_codex_box(&typed), Some("first line\nsecond line".into()));
+    }
+
+    #[test]
+    fn a_codex_menu_is_not_the_box() {
+        let approval = "  $ curl -sI https://example.com\n\n› 1. Yes, proceed (y)\n  2. Yes, and don't ask again (p)\n  3. No, and tell Codex what to do differently (esc)\n";
+        assert_eq!(typed_in_codex_box(approval), None);
+        assert_eq!(typed_in_codex_box("no box here\n"), None);
+    }
+
+    #[test]
+    fn delivery_and_the_tail_follow_the_hired_harness() {
+        crate::testing::with_temp_ranch(|_| {
+            assert_eq!(running_harness(), Harness::Claude, "nothing hired");
+            let mut cfg = config::load_config();
+            cfg.cowpoke = Some(CowpokeConfig { name: "Dusty".into(), harness: Harness::Codex });
+            config::save_config(&cfg).unwrap();
+            assert_eq!(running_harness(), Harness::Codex);
+        });
+    }
+
+    /// Cowpokes hired before harnesses have no `harness:` and stay Claude;
+    /// a Claude cowpoke's config is written exactly as it was.
+    #[test]
+    fn the_cowpoke_config_keeps_its_old_shape() {
+        let old: CowpokeConfig = serde_yaml::from_str("name: Dusty\n").unwrap();
+        assert_eq!(old.harness, Harness::Claude);
+        assert_eq!(serde_yaml::to_string(&old).unwrap(), "name: Dusty\n");
+        let codex = CowpokeConfig { name: "Dusty".into(), harness: Harness::Codex };
+        let text = serde_yaml::to_string(&codex).unwrap();
+        assert_eq!(serde_yaml::from_str::<CowpokeConfig>(&text).unwrap(), codex);
     }
 }
