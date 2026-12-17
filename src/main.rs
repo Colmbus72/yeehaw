@@ -220,8 +220,11 @@ fn handle_cowpoke_subcommand(args: &[String]) {
             None => fail(anyhow::anyhow!("usage: yeehaw cowpoke untrust <name>")),
         },
         Some("trusted") => {
-            for (name, fp) in cowpoke_mail::trusted_in(&cowpoke_mail::authorized_keys()) {
-                println!("{name}  {fp}");
+            for c in cowpoke_mail::trusted_in(&cowpoke_mail::authorized_keys()) {
+                println!("{}  {}", c.name, c.fingerprint);
+                for w in c.warnings() {
+                    println!("  \x1b[33mwarning:\x1b[0m {w}");
+                }
             }
         }
         Some("neighbor") | Some("neighbors") => {
@@ -385,6 +388,8 @@ Usage:
   yeehaw window           Open Cowpoke for desktop (install | update | path)
   yeehaw connect <barn>   Open a barn's dashboard over SSH
   yeehaw hooks install    Track Claude sessions you start outside Yeehaw
+  yeehaw cowpoke pair <name> <user@host|barn>
+                          Let this machine's cowpoke message another's
   yeehaw --version        Print the version
 
 Inside the dashboard, press ? for keys.";
@@ -938,11 +943,15 @@ mod help_tests {
     #[test]
     fn help_lists_only_what_a_person_types() {
         let h = help_text();
-        for shown in ["yeehaw invite", "yeehaw window", "yeehaw connect", "yeehaw hooks install", "--version"] {
+        for shown in ["yeehaw invite", "yeehaw window", "yeehaw connect", "yeehaw hooks install", "yeehaw cowpoke pair <name> <user@host|barn>", "--version"] {
             assert!(h.contains(shown), "help should show {shown}");
         }
-        for hidden in ["cowpoke", "ranch", "gate", "mcp-server", "trail", "worm", "sync", "skills", "brand", "deliver"] {
+        for hidden in ["ranch", "gate", "mcp-server", "trail", "worm", "sync", "skills", "brand", "deliver"] {
             assert!(!h.contains(&format!("yeehaw {hidden}")), "help should not advertise {hidden}");
+        }
+        // `cowpoke pair` is typed by a person; the rest of `cowpoke` is plumbing.
+        for (at, _) in h.match_indices("yeehaw cowpoke") {
+            assert!(h[at..].starts_with("yeehaw cowpoke pair "), "help should only show cowpoke pair: {}", &h[at..]);
         }
     }
 }
