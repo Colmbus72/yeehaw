@@ -131,9 +131,11 @@ const STALE_NOTE: Color = Color::Rgb(190, 90, 80);
 
 /// The window types the filter can toggle. Order here is the order shown in the
 /// filter panel.
-pub const WINDOW_TYPES: &[&str] = &["claude", "shell", "ssh", "worm", "trail"];
+pub const WINDOW_TYPES: &[&str] = &["claude", "codex", "shell", "ssh", "worm", "trail"];
 
 const CLAUDE: &str = "claude";
+/// The coding-agent window types: what `c` narrows the grid to.
+const AGENT_TYPES: &[&str] = &[CLAUDE, "codex"];
 /// Bucket for windows created before scope tagging existed.
 const UNTAGGED: &str = "untagged";
 
@@ -149,7 +151,7 @@ fn type_key(w: &TmuxWindow) -> &str {
 ///
 /// Every one is answered by [`SessionGridView::handle_input`]. `[l] local` is
 /// the newest and was live, drawn on no line anywhere, for a whole task.
-const HINTS: &[&str] = &["[1-9] jump", "[c] claude", "[l] local", "[f] filter", "[esc] back"];
+const HINTS: &[&str] = &["[1-9] jump", "[c] agents", "[l] local", "[f] filter", "[esc] back"];
 
 /// Drawn last and dropped last.
 ///
@@ -503,17 +505,18 @@ impl SessionGridView {
         cells
     }
 
-    fn claude_only(&self) -> bool {
-        self.active_types.len() == 1 && self.active_types.contains(CLAUDE)
+    /// Only coding-agent windows (Claude and Codex) showing.
+    fn agents_only(&self) -> bool {
+        self.active_types.len() == AGENT_TYPES.len()
+            && AGENT_TYPES.iter().all(|t| self.active_types.contains(*t))
     }
 
-    fn toggle_claude_only(&mut self) {
-        if self.claude_only() {
+    fn toggle_agents_only(&mut self) {
+        if self.agents_only() {
             self.active_types = WINDOW_TYPES.iter().map(|t| t.to_string()).collect();
             self.active_types.insert(UNTAGGED.to_string());
         } else {
-            self.active_types.clear();
-            self.active_types.insert(CLAUDE.to_string());
+            self.active_types = AGENT_TYPES.iter().map(|t| t.to_string()).collect();
         }
     }
 
@@ -536,7 +539,7 @@ impl SessionGridView {
     /// Local showing and every connected barn hidden — the state `l` toggles.
     ///
     /// Derived from `hidden_origins` rather than kept as its own flag, for the
-    /// same reason `claude_only` is derived from `active_types`: a second copy
+    /// same reason `agents_only` is derived from `active_types`: a second copy
     /// of the answer is a header that eventually describes a grid nobody is
     /// looking at. With no barns connected there is nothing to be "only" of, so
     /// this is false and the header stays quiet.
@@ -625,7 +628,7 @@ impl SessionGridView {
         match key {
             KeyCode::Esc | KeyCode::Char('v') => GridAction::Back,
             KeyCode::Char('c') => {
-                self.toggle_claude_only();
+                self.toggle_agents_only();
                 GridAction::None
             }
             KeyCode::Char('l') => {
@@ -732,7 +735,7 @@ impl SessionGridView {
     /// What the header says about the source filter.
     ///
     /// A hidden cell takes its number with it and leaves nothing behind, so the
-    /// header has to name what is being held back — the job `· claude only` has
+    /// header has to name what is being held back — the job `· agents only` has
     /// done since the grid shipped. Naming the barns individually rather than
     /// always saying "local only" matters: with one barn of two hidden, "local
     /// only" would be a plain lie about what is on screen.
@@ -762,8 +765,8 @@ impl SessionGridView {
         remote: &HashMap<String, RemoteFrame>,
         stale: &HashSet<&str>,
     ) {
-        let filter_note = if self.claude_only() {
-            " · claude only".to_string()
+        let filter_note = if self.agents_only() {
+            " · agents only".to_string()
         } else if self.active_types.len() < WINDOW_TYPES.len() + 1 {
             let mut t: Vec<&str> = self.active_types.iter().map(|s| s.as_str()).collect();
             t.sort();
@@ -1417,13 +1420,13 @@ mod tests {
     #[test]
     fn claude_toggle_narrows_then_restores() {
         let mut v = SessionGridView::new(GridScope::All);
-        assert!(!v.claude_only());
+        assert!(!v.agents_only());
 
-        v.toggle_claude_only();
-        assert!(v.claude_only());
+        v.toggle_agents_only();
+        assert!(v.agents_only());
 
-        v.toggle_claude_only();
-        assert!(!v.claude_only());
+        v.toggle_agents_only();
+        assert!(!v.agents_only());
         assert!(v.active_types.contains("shell"));
         assert!(v.active_types.contains("ssh"));
     }
@@ -1507,19 +1510,20 @@ mod tests {
     }
 
     #[test]
-    fn claude_only_filter_hides_other_types() {
+    fn agents_only_filter_hides_other_types() {
         let mut v = SessionGridView::new(GridScope::All);
         let windows = vec![
             win(1, "claude", "P", "local"),
             win(2, "shell", "P", "local"),
             win(3, "ssh", "P", "local"),
+            win(4, "codex", "P", "local"),
         ];
-        assert_eq!(v.visible(&windows).len(), 3);
+        assert_eq!(v.visible(&windows).len(), 4, "a codex window is on the grid by default");
 
-        v.toggle_claude_only();
+        v.toggle_agents_only();
         let visible = v.visible(&windows);
-        assert_eq!(visible.len(), 1);
-        assert_eq!(visible[0].window_type, "claude");
+        let types: Vec<&str> = visible.iter().map(|w| w.window_type.as_str()).collect();
+        assert_eq!(types, ["claude", "codex"]);
     }
 
     #[test]
@@ -2985,7 +2989,7 @@ mod tests {
     #[test]
     fn the_header_says_which_sources_it_is_hiding() {
         // A hidden cell leaves the count and nothing else. `c` has said
-        // "claude only" since the grid shipped for exactly this reason: a grid
+        // "agents only" since the grid shipped for exactly this reason: a grid
         // showing fewer sessions than exist has to say so.
         let mut v = SessionGridView::new(GridScope::All);
         let local = vec![win(1, "claude", "P", "local")];
@@ -3388,7 +3392,7 @@ mod tests {
     /// the check would go on passing.
     const HINT_TEXTS: &[&str] = &[
         "[1-9] jump",
-        "[c] claude",
+        "[c] agents",
         "[l] local",
         "[f] filter",
         "[esc] back",

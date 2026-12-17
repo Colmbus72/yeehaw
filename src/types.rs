@@ -111,6 +111,13 @@ pub struct Config {
     /// This barn's cowpoke, once hired. Per machine, like `this_barn`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cowpoke: Option<CowpokeConfig>,
+    /// Which key on a project or livestock row starts which coding agent. See
+    /// `crate::harness`. Absent means `c → claude`, as before this existed.
+    #[serde(
+        default = "crate::harness::default_bindings",
+        deserialize_with = "crate::harness::deserialize_bindings"
+    )]
+    pub harnesses: Vec<crate::harness::HarnessBinding>,
 }
 
 /// A barn's cowpoke: its long-running Claude session. See `crate::cowpoke`.
@@ -131,6 +138,7 @@ impl Default for Config {
             tmux: TmuxConfig::default(),
             this_barn: None,
             cowpoke: None,
+            harnesses: crate::harness::default_bindings(),
         }
     }
 }

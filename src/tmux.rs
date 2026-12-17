@@ -4,6 +4,7 @@ use std::process::Command;
 use anyhow::{Context, Result};
 
 use crate::config;
+use crate::harness::Harness;
 use crate::types::Barn;
 
 pub const YEEHAW_SESSION: &str = "yeehaw";
@@ -579,44 +580,39 @@ fn compose_claude_command(mcp_config: &str, allowed_tools: &str, settings: &str)
     )
 }
 
-pub fn create_claude_window(working_dir: &str, window_name: &str) -> Result<u32> {
-    let claude_cmd = claude_base_command();
-
-    let output = Command::new("tmux")
-        .args([
-            "new-window", "-a", "-d",
-            "-P", "-F", "#{window_index}",
-            "-t", YEEHAW_SESSION,
-            "-n", window_name,
-            "-c", working_dir,
-            &claude_cmd,
-        ])
-        .output()
-        .context("Failed to create claude window")?;
-
-    let idx = parse_new_window_index(&output, "claude")?;
-
-    set_window_type(idx, "claude");
-    Ok(idx)
+/// The command a Claude window started from a project or livestock row runs.
+///
+/// `--append-system-prompt`, not `--system-prompt`: the latter *replaces*
+/// Claude Code's whole default system prompt — its tool instructions, its
+/// coding guidance — with a few lines of project context, leaving a session
+/// that has the yeehaw tools and little idea how to work.
+fn claude_session_command(model: Option<&str>, context: &str) -> String {
+    let mut cmd = claude_base_command();
+    if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
+        cmd.push_str(&format!(" --model {}", single_quote(m)));
+    }
+    if !context.is_empty() {
+        cmd.push_str(&format!(" --append-system-prompt {}", single_quote(context)));
+    }
+    cmd
 }
 
-pub fn create_claude_window_with_context(
+/// Open a background window running `harness` in `working_dir`, with the
+/// yeehaw MCP server, the status hooks and `context` (the project summary and
+/// wiki index from `crate::context`). Tagged with the harness's window type, so
+/// [`is_agent_type`] reads its status from the hooks.
+///
+/// `-d`: the caller shows a splash first and switches when it is done.
+pub fn create_agent_window(
+    harness: Harness,
+    model: Option<&str>,
     working_dir: &str,
     window_name: &str,
     context: &str,
 ) -> Result<u32> {
-    // `--append-system-prompt`, not `--system-prompt`: the latter replaces
-    // Claude Code's whole default system prompt with these few lines of
-    // project context. `single_quote`, not `shell_escape`: the context is
-    // text, and a leading `~/` in it is not a path to expand.
-    let claude_cmd = if context.is_empty() {
-        claude_base_command()
-    } else {
-        format!(
-            "{} --append-system-prompt {}",
-            claude_base_command(),
-            single_quote(context),
-        )
+    let cmd = match harness {
+        Harness::Claude => claude_session_command(model, context),
+        Harness::Codex => crate::harness::codex_session_command(model, context)?,
     };
 
     let output = Command::new("tmux")
@@ -626,15 +622,23 @@ pub fn create_claude_window_with_context(
             "-t", YEEHAW_SESSION,
             "-n", window_name,
             "-c", working_dir,
-            &claude_cmd,
+            &cmd,
         ])
         .output()
-        .context("Failed to create claude window")?;
+        .with_context(|| format!("Failed to create {} window", harness.name()))?;
 
-    let idx = parse_new_window_index(&output, "claude")?;
+    let idx = parse_new_window_index(&output, harness.name())?;
 
-    set_window_type(idx, "claude");
+    set_window_type(idx, harness.name());
     Ok(idx)
+}
+
+pub fn create_claude_window_with_context(
+    working_dir: &str,
+    window_name: &str,
+    context: &str,
+) -> Result<u32> {
+    create_agent_window(Harness::Claude, None, working_dir, window_name, context)
 }
 
 /// Open a background window running `command`, tagged `window_type`.
@@ -716,9 +720,12 @@ pub(crate) fn set_window_type_pub(window_index: u32, window_type: &str) {
     set_window_type(window_index, window_type)
 }
 
-/// Window types that run Claude Code and so report status through hooks.
-pub(crate) fn is_claude_type(window_type: &str) -> bool {
-    window_type == "claude" || window_type == crate::cowpoke::WINDOW_TYPE
+/// Window types that run a coding agent (Claude Code or Codex) and so report
+/// status through the hook script's signal files.
+pub(crate) fn is_agent_type(window_type: &str) -> bool {
+    window_type == Harness::Claude.name()
+        || window_type == Harness::Codex.name()
+        || window_type == crate::cowpoke::WINDOW_TYPE
 }
 
 fn set_window_type(window_index: u32, window_type: &str) {
@@ -817,7 +824,7 @@ pub const YEEHAW_MCP_TOOLS: &[&str] = &[
     "mcp__yeehaw__list_terraform_state_files",
 ];
 
-fn mcp_server_path() -> String {
+pub(crate) fn mcp_server_path() -> String {
     // Prefer `which yeehaw` to find the installed binary.
     // Avoids baking in a cargo target/ path (unsigned dev builds trigger
     // syspolicyd loops on macOS).
@@ -1193,10 +1200,10 @@ fn is_claude_working(pane_title: &str) -> bool {
 }
 
 pub fn get_window_status(window: &TmuxWindow) -> WindowStatusInfo {
-    let is_claude = is_claude_type(&window.window_type);
+    let is_claude = is_agent_type(&window.window_type);
     let relative_time = format_relative_time(window.window_activity);
 
-    // Claude sessions - check signals first
+    // Agent sessions (Claude, Codex) - check signals first
     if is_claude {
         // Try reading signal file for more accurate status
         if let Some(signal) = crate::signals::read_signal(&window.pane_id) {
@@ -1930,12 +1937,14 @@ mod tests {
     fn sh_argv(cmd: &str) -> Vec<String> {
         let args = cmd.strip_prefix("claude ").expect("command starts with claude");
         let out = std::process::Command::new("sh")
-            .args(["-c", &format!("set -- {}; printf '%s\\n' \"$@\"", args)])
+            // NUL-separated: an argument (the project context) can itself
+            // hold newlines.
+            .args(["-c", &format!("set -- {}; printf '%s\\0' \"$@\"", args)])
             .output()
             .expect("sh should be runnable");
         String::from_utf8_lossy(&out.stdout)
-            .trim_end_matches('\n')
-            .split('\n')
+            .trim_end_matches('\0')
+            .split('\0')
             .map(|s| s.to_string())
             .collect()
     }
@@ -1966,6 +1975,39 @@ mod tests {
                 "the hook points outside this ranch: {command}",
             );
         });
+    }
+
+    /// `--system-prompt` replaces Claude Code's own system prompt outright, so
+    /// a session started from a project row lost its built-in instructions
+    /// and kept only the few lines of project context. The context has to be
+    /// *appended*, and reach Claude as one argument however it is written.
+    #[test]
+    fn project_context_is_appended_to_claudes_system_prompt_not_swapped_in() {
+        crate::testing::with_temp_ranch(|_| {
+            let ctx = "Project: it's \"api\"\nSummary: $(id) ~/notes";
+            let argv = sh_argv(&claude_session_command(None, ctx));
+            assert!(!argv.iter().any(|a| a == "--system-prompt"), "{argv:?}");
+            let at = argv
+                .iter()
+                .position(|a| a == "--append-system-prompt")
+                .expect("the context is appended");
+            assert_eq!(argv[at + 1], ctx);
+            assert_eq!(argv.len(), at + 2);
+
+            let with_model = sh_argv(&claude_session_command(Some("example-model"), ""));
+            assert!(!with_model.iter().any(|a| a == "--append-system-prompt"), "no context, no flag");
+            let m = with_model.iter().position(|a| a == "--model").expect("the model is passed");
+            assert_eq!(with_model[m + 1], "example-model");
+        });
+    }
+
+    #[test]
+    fn a_codex_window_reports_status_like_a_claude_one() {
+        assert!(is_agent_type("claude"));
+        assert!(is_agent_type("codex"));
+        assert!(is_agent_type(crate::cowpoke::WINDOW_TYPE));
+        assert!(!is_agent_type("shell"));
+        assert!(!is_agent_type(""));
     }
 
     #[test]

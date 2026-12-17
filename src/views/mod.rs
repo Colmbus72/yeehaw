@@ -16,3 +16,4 @@ pub mod ranchhand_detail;
 pub mod trail_view;
 pub mod vault_view;
 pub mod sync_view;
+pub mod harnesses_view;

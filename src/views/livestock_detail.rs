@@ -7,6 +7,7 @@ use crate::components::list::{self, ListItem, ListState, ItemStatus};
 use crate::components::livestock_header;
 use crate::components::panel::Panel;
 use crate::components::text_input::TextInput;
+use crate::harness::{self, Harness, HarnessKey};
 use crate::tmux::{self, TmuxWindow};
 use crate::types::*;
 
@@ -21,7 +22,8 @@ enum FocusedPanel {
 pub enum LivestockAction {
     None,
     OpenLogs,
-    OpenClaude,
+    /// Start a coding agent in this livestock's directory.
+    OpenAgent(Harness),
     OpenShell,
     OpenTrail(usize),
     SelectWindow(usize),
@@ -54,6 +56,8 @@ enum WizardMode {
 }
 
 pub struct LivestockDetailView {
+    /// The agent keys this page answers to. Set by the app from config.
+    pub harnesses: Vec<HarnessKey>,
     focused_panel: FocusedPanel,
     sessions_state: ListState,
     trails_state: ListState,
@@ -79,6 +83,7 @@ pub struct LivestockDetailView {
 impl LivestockDetailView {
     pub fn new() -> Self {
         Self {
+            harnesses: harness::default_keys(),
             focused_panel: FocusedPanel::Sessions,
             sessions_state: ListState::new(),
             trails_state: ListState::new(),
@@ -242,8 +247,14 @@ impl LivestockDetailView {
         match self.focused_panel {
             FocusedPanel::Sessions => {
                 match key {
-                    KeyCode::Char('c') if crate::config::livestock_is_on_this_machine(livestock) => {
-                        LivestockAction::OpenClaude
+                    // An agent starts in a directory on this machine, so it
+                    // is only offered for livestock that lives here.
+                    KeyCode::Char(c)
+                        if crate::config::livestock_is_on_this_machine(livestock)
+                            && harness::harness_for(&self.harnesses, c).is_some() =>
+                    {
+                        harness::harness_for(&self.harnesses, c)
+                            .map_or(LivestockAction::None, LivestockAction::OpenAgent)
                     }
                     KeyCode::Char('s') => LivestockAction::OpenShell,
                     KeyCode::Char('j') | KeyCode::Down => {
@@ -341,14 +352,11 @@ impl LivestockDetailView {
             .split(chunks[1]);
 
         // Sessions panel (left)
+        let hints = session_hints(&self.harnesses, crate::config::livestock_is_on_this_machine(livestock));
         let sessions_panel = Panel {
             title: "Sessions",
             focused: self.focused_panel == FocusedPanel::Sessions,
-            hints: Some(if crate::config::livestock_is_on_this_machine(livestock) {
-                "[c] claude  [s] shell"
-            } else {
-                "[s] shell"
-            }),
+            hints: Some(&hints),
         };
         let sessions_inner = sessions_panel.render(frame, panels[0]);
 
@@ -868,4 +876,50 @@ fn parse_iso_timestamp(s: &str) -> Option<u64> {
 
 fn is_leap_year(y: u64) -> bool {
     (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+/// The sessions panel's hints: one per agent key, when an agent can start
+/// here, then the shell.
+fn session_hints(harnesses: &[HarnessKey], here: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if here {
+        parts.extend(harnesses.iter().map(|k| format!("[{}] {}", k.key, k.harness.name())));
+    }
+    parts.push("[s] shell".to_string());
+    parts.join("  ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_agent_key_opens_its_harness_for_livestock_here() {
+        let _ranch = crate::testing::temp_ranch();
+        let project: Project = serde_yaml::from_str("name: api\npath: /tmp/api\n").unwrap();
+        let here: Livestock = serde_yaml::from_str("name: web\npath: /tmp/web\n").unwrap();
+        assert!(crate::config::livestock_is_on_this_machine(&here), "fixture is local");
+
+        let mut view = LivestockDetailView::new();
+        view.harnesses.push(HarnessKey { key: 'o', harness: Harness::Codex, model: None });
+        let mut press = |c: char, ls: &Livestock| view.handle_input(KeyCode::Char(c), &project, ls, 0, 0);
+
+        assert!(matches!(press('c', &here), LivestockAction::OpenAgent(Harness::Claude)));
+        assert!(matches!(press('o', &here), LivestockAction::OpenAgent(Harness::Codex)));
+        assert!(matches!(press('x', &here), LivestockAction::None));
+
+        let mut away = here.clone();
+        away.barn = Some("example-remote".into());
+        assert!(matches!(press('o', &away), LivestockAction::None), "not for livestock on another barn");
+    }
+
+    #[test]
+    fn the_hints_name_every_agent_key_only_where_one_can_start() {
+        let keys = vec![
+            HarnessKey { key: 'c', harness: Harness::Claude, model: None },
+            HarnessKey { key: 'o', harness: Harness::Codex, model: None },
+        ];
+        assert_eq!(session_hints(&keys, true), "[c] claude  [o] codex  [s] shell");
+        assert_eq!(session_hints(&keys, false), "[s] shell");
+    }
 }

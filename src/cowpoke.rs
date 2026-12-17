@@ -15,7 +15,7 @@ use crate::tmux::{self, TmuxWindow};
 use crate::types::CowpokeConfig;
 
 /// tmux window type (`@yeehaw_type`) of the cowpoke's window. Treated as a
-/// Claude session everywhere a status is read; see [`tmux::is_claude_type`].
+/// Claude session everywhere a status is read; see [`tmux::is_agent_type`].
 pub const WINDOW_TYPE: &str = "cowpoke";
 
 pub fn dir() -> PathBuf {

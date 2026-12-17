@@ -148,12 +148,14 @@ fn get_hotkey_groups(scope: &str) -> Vec<HotkeyGroup> {
                 title: "Actions",
                 keys: vec![
                     ("c", "Open Claude / connect to barn"),
+                    ("o", "Open Codex, once switched on in h"),
                     ("C-d", "Disconnect from barn"),
                     ("s", "SSH to barn / open shell"),
                     ("n", "Create new item"),
                     ("d", "Delete item"),
                     ("v", "Live session grid"),
                     ("C-s", "Sync with connected barns"),
+                    ("h", "Harnesses: which key opens which agent"),
                 ],
             });
             groups.push(HotkeyGroup {
@@ -172,6 +174,7 @@ fn get_hotkey_groups(scope: &str) -> Vec<HotkeyGroup> {
                 keys: vec![
                     ("1-9", "Switch to that session"),
                     ("c", "Open Claude for livestock"),
+                    ("o", "Open Codex for livestock, if on"),
                     ("s", "Open shell for livestock"),
                     ("w", "Open wiki"),
                     ("i", "Open issues"),
@@ -215,7 +218,7 @@ fn get_hotkey_groups(scope: &str) -> Vec<HotkeyGroup> {
                 title: "Session Grid",
                 keys: vec![
                     ("1-9", "Jump to that session"),
-                    ("c", "Claude sessions only"),
+                    ("c", "Agent sessions only (Claude, Codex)"),
                     ("l", "Local sessions only"),
                     ("f", "Open the filter"),
                     ("v / Esc", "Back"),
@@ -243,6 +246,7 @@ fn get_hotkey_groups(scope: &str) -> Vec<HotkeyGroup> {
                 keys: vec![
                     ("1-9", "Switch to that session"),
                     ("c", "Open Claude"),
+                    ("o", "Open Codex, if on"),
                     ("s", "Open shell"),
                     ("l", "View logs"),
                     ("e", "Edit livestock"),
