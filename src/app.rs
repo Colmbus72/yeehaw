@@ -105,7 +105,7 @@ pub struct App {
     /// starts an agent. Read when the app starts and when the Harnesses page
     /// saves — see [`App::load_harness_keys`].
     pub harness_keys: Vec<HarnessKey>,
-    /// The Harnesses page (`h` on the dashboard), drawn over it while open.
+    /// The Harnesses page (`a` on the dashboard), drawn over it while open.
     pub harnesses_view: Option<HarnessesView>,
     /// Idle ticks counted for the cowpoke's mail check.
     pub mail_ticks: u32,
@@ -889,7 +889,7 @@ pub fn run(terminal: &mut DefaultTerminal) -> Result<()> {
                                     app.open_session_grid(GridScope::All);
                                     continue;
                                 }
-                                KeyCode::Char('h') => {
+                                KeyCode::Char('a') => {
                                     app.harnesses_view =
                                         Some(HarnessesView::new(config::load_config().harnesses));
                                     continue;
@@ -2565,7 +2565,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
             AppView::SessionGrid => "sessiongrid",
             _ => "general",
         };
-        help_overlay::render_help_overlay(frame, area, scope);
+        help_overlay::render_help_overlay(frame, area, scope, &app.harness_keys);
     }
 
     // Confirm dialog (renders on top of everything, including help)
@@ -2726,6 +2726,7 @@ fn get_bottom_bar_items(view: &AppView) -> Vec<(&'static str, &'static str)> {
         AppView::Global => vec![
             ("v", "visualizer"),
             ("@", "cowpoke"),
+            ("a", "agents"),
             ("C-s", "sync"),
             ("q", "detach"),
             ("Q", "quit"),

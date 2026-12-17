@@ -2,9 +2,9 @@
 //!
 //! `c` on a project or livestock row has always started Claude Code there.
 //! A harness is the CLI behind such a key, and the user maps keys to harnesses
-//! on the Harnesses page (`h` on the dashboard). Out of the box the only
-//! mapping is `c → claude`; Codex is offered once the user adds it there and
-//! only while `codex` is on PATH.
+//! on the Harnesses page (`a` on the dashboard). Out of the box the only
+//! mapping is `c → claude`; Codex is offered once the user adds it there.
+//! Either is offered only while its CLI is on PATH.
 //!
 //! Accounts are each CLI's own business. Yeehaw starts the CLI with its MCP
 //! server, its status hooks and a short project context; signing in (`codex
@@ -101,15 +101,16 @@ pub(crate) fn deserialize_bindings<'de, D: Deserializer<'de>>(
 /// Keys that already do something on a row where a harness key is read, so a
 /// harness cannot be bound to them.
 ///
-/// The union of the dashboard (`q` `v` `h`, and `n` `d` `j` `k` `g` on its
+/// The union of the dashboard (`q` `v` `a`, and `n` `d` `j` `k` `g` on its
 /// projects panel), a project's page (`w` `i` `e`, and `s` `n` `j` `k` `g` on
 /// its livestock panel) and a livestock's page (`e` `l`, `s` `j` `k`, and `n`
 /// `d` on its trails panel). A key bound over one of these would either never
 /// fire or take the existing action away.
-pub const RESERVED_KEYS: &[char] = &['d', 'e', 'g', 'h', 'i', 'j', 'k', 'l', 'n', 'q', 's', 'v', 'w'];
+pub const RESERVED_KEYS: &[char] = &['a', 'd', 'e', 'g', 'i', 'j', 'k', 'l', 'n', 'q', 's', 'v', 'w'];
 
-/// Check a key typed for `harness` against the rules and the other bindings.
-pub fn validate_key(key: &str, harness: Harness, bindings: &[HarnessBinding]) -> Result<char, String> {
+/// Check a key against the rules that hold whatever the other harnesses use:
+/// one lowercase letter, not one the rows already answer to.
+pub fn check_key(key: &str) -> Result<char, String> {
     let mut chars = key.chars();
     let c = match (chars.next(), chars.next()) {
         (Some(c), None) => c,
@@ -121,6 +122,12 @@ pub fn validate_key(key: &str, harness: Harness, bindings: &[HarnessBinding]) ->
     if RESERVED_KEYS.contains(&c) {
         return Err(format!("'{}' already does something on those rows", c));
     }
+    Ok(c)
+}
+
+/// [`check_key`], and not a key another harness holds.
+pub fn validate_key(key: &str, harness: Harness, bindings: &[HarnessBinding]) -> Result<char, String> {
+    let c = check_key(key)?;
     if let Some(other) = bindings.iter().find(|b| b.harness != harness && b.key == key) {
         return Err(format!("'{}' already opens {}", c, other.harness.label()));
     }
@@ -158,17 +165,14 @@ pub fn usable_keys(bindings: &[HarnessBinding], offered: impl Fn(Harness) -> boo
     out
 }
 
-/// Whether `harness` can be offered on this machine.
+/// Whether `harness` can be offered on this machine: its CLI is on PATH.
 ///
-/// Claude is offered whether or not `claude` resolves here, as it always has
-/// been: it is the default, and the PATH yeehaw sees is not always the one the
-/// tmux window's login shell will. Codex is opt-in, so it is held to the
-/// stricter test.
+/// The same rule for every harness, Claude included. A key that opens a
+/// window only for the shell in it to say "command not found" is worse than
+/// no key — the same reason agent keys are not drawn for livestock on another
+/// barn.
 pub fn is_offered(harness: Harness) -> bool {
-    match harness {
-        Harness::Claude => true,
-        Harness::Codex => is_installed(harness),
-    }
+    is_installed(harness)
 }
 
 /// Whether the harness's executable is on PATH. One `which`, so call it when

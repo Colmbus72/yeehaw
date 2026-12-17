@@ -24,7 +24,7 @@ yeehaw
 
 Config lives in `~/.yeehaw/`. Press `n` from the dashboard to create your first project or barn, then `c` to start Claude in it. Claude sessions started from Yeehaw get its MCP server automatically. To add it elsewhere: `claude mcp add yeehaw -- yeehaw mcp-server`.
 
-Prefer Codex? Press `h` on the dashboard and switch it on: `o` (or a key you pick) then starts a Codex session the same way, with the same MCP server and status. Sign in with `codex login` first; Yeehaw leaves accounts to the CLI.
+Prefer Codex? Press `a` (agents) on the dashboard and switch it on: `o` (or any free letter you pick) then starts a Codex session the same way, with the same MCP server and status. Each agent's key appears only while its CLI is on PATH. Sign in with `codex login` first; Yeehaw leaves accounts to the CLI.
 
 ## Features
 
@@ -101,7 +101,7 @@ Prefer Codex? Press `h` on the dashboard and switch it on: `o` (or a key you pic
 | `Esc` | back | `s` | shell / SSH |
 | `?` | help | `v` | session grid |
 | `q` | detach | `Q` | quit |
-| `h` | harnesses (agent keys) | `o` | Codex, once switched on |
+| `a` | agents: which key opens Claude / Codex | | |
 
 From any window: `Ctrl+Y` dashboard · `Ctrl+H`/`Ctrl+L` prev/next window · `Ctrl+P` vault · `Ctrl+Q` home (local dashboard, from any session or barn)
 

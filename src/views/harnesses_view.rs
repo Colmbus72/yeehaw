@@ -1,8 +1,10 @@
 //! The Harnesses page: which key on a project or livestock row starts which
-//! coding agent. `h` on the dashboard; drawn over it like the help overlay.
+//! coding agent. `a` (agents) on the dashboard; drawn over it like the help
+//! overlay.
 //!
-//! Deliberately small. One row per harness with its key, whether it is on, and
-//! whether its CLI is on PATH; switch a harness on or off and change its key.
+//! Deliberately small. One row per harness with its key, whether it is on,
+//! whether its CLI is on PATH and its model if config.yaml sets one; switch a
+//! harness on or off and change its key. Models are set in config.yaml.
 //! Every change is written to config.yaml at once, so there is no save step to
 //! forget.
 
@@ -74,7 +76,7 @@ impl HarnessesView {
         }
         self.message = None;
         match key {
-            KeyCode::Esc | KeyCode::Char('h') | KeyCode::Char('q') => HarnessesAction::Close,
+            KeyCode::Esc | KeyCode::Char('a') | KeyCode::Char('q') => HarnessesAction::Close,
             KeyCode::Char('j') | KeyCode::Down => {
                 self.cursor = (self.cursor + 1).min(Harness::ALL.len() - 1);
                 HarnessesAction::None
@@ -114,21 +116,53 @@ impl HarnessesView {
         HarnessesAction::Save(self.bindings.clone())
     }
 
+    /// Give the selected harness key `c`, switching it on if it was off.
+    ///
+    /// A key another harness holds is swapped rather than refused: giving
+    /// Codex `c` hands Claude Codex's old key. Only a key no harness may have
+    /// (reserved, or not a letter) is refused.
     fn set_key(&mut self, c: char) -> HarnessesAction {
         let h = self.selected();
-        match harness::validate_key(&c.to_string(), h, &self.bindings) {
-            Ok(key) => {
-                match self.bindings.iter_mut().find(|b| b.harness == h) {
-                    Some(b) => b.key = key.to_string(),
-                    None => self.bindings.push(HarnessBinding { key: key.to_string(), harness: h, model: None }),
-                }
-                HarnessesAction::Save(self.bindings.clone())
-            }
+        let key = match harness::check_key(&c.to_string()) {
+            Ok(key) => key.to_string(),
             Err(e) => {
                 self.message = Some(e);
-                HarnessesAction::None
+                return HarnessesAction::None;
             }
+        };
+        let old = self.binding(h).map(|b| b.key.clone());
+        if old.as_deref() == Some(key.as_str()) {
+            return HarnessesAction::None;
         }
+        if let Some(i) = self.bindings.iter().position(|b| b.harness != h && b.key == key) {
+            let other = self.bindings[i].harness;
+            // Off harnesses hold no key to swap with, so the displaced one
+            // takes the first letter left once `key` is spoken for.
+            let replacement = old.clone().or_else(|| {
+                let mut taken = self.bindings.clone();
+                taken.push(HarnessBinding { key: key.clone(), harness: h, model: None });
+                ('a'..='z')
+                    .find(|c| harness::validate_key(&c.to_string(), other, &taken).is_ok())
+                    .map(|c| c.to_string())
+            });
+            let Some(replacement) = replacement else {
+                self.message = Some("No free key left".into());
+                return HarnessesAction::None;
+            };
+            self.message = Some(format!(
+                "Swapped: {} is now {}, {} is now {}",
+                h.label(),
+                key,
+                other.label(),
+                replacement
+            ));
+            self.bindings[i].key = replacement;
+        }
+        match self.bindings.iter_mut().find(|b| b.harness == h) {
+            Some(b) => b.key = key,
+            None => self.bindings.push(HarnessBinding { key, harness: h, model: None }),
+        }
+        HarnessesAction::Save(self.bindings.clone())
     }
 
     pub fn render(&self, frame: &mut Frame, area: Rect) {
@@ -136,7 +170,10 @@ impl HarnessesView {
         let mut lines: Vec<Line> = vec![
             Line::from(Span::styled("Which key opens which coding agent on a project or livestock row.", dim)),
             Line::from(""),
-            Line::from(Span::styled(format!("    {:<5}{:<10}{:<6}{}", "key", "harness", "", "installed"), dim)),
+            Line::from(Span::styled(
+                format!("    {:<5}{:<10}{:<6}{:<12}{}", "key", "harness", "", "installed", "model"),
+                dim,
+            )),
         ];
         for (i, h) in Harness::ALL.iter().enumerate() {
             let binding = self.binding(*h);
@@ -155,8 +192,9 @@ impl HarnessesView {
                     format!("{:<6}", if on { "on" } else { "off" }),
                     if on { Style::default().fg(Color::Green) } else { dim },
                 ),
+                Span::styled(format!("{:<12}", if self.installed[i] { "yes" } else { "not on PATH" }), dim),
                 Span::styled(
-                    if self.installed[i] { "yes".to_string() } else { format!("no ({} not on PATH)", h.binary()) },
+                    binding.and_then(|b| b.model.clone()).unwrap_or_else(|| "default".into()),
                     dim,
                 ),
             ]));
@@ -225,21 +263,56 @@ mod tests {
     }
 
     #[test]
-    fn a_key_is_changed_only_to_one_that_is_free() {
+    fn any_free_letter_can_be_chosen_and_a_reserved_one_cannot() {
         let mut v = HarnessesView::with_installed(harness::default_bindings(), vec![true, true]);
         v.handle_key(KeyCode::Char('j'));
         v.handle_key(KeyCode::Char(' ')); // codex on, at o
 
         v.handle_key(KeyCode::Char('r'));
-        assert!(matches!(v.handle_key(KeyCode::Char('c')), HarnessesAction::None), "c is Claude's");
-        assert!(v.message.as_deref().unwrap_or("").contains("Claude"));
-        v.handle_key(KeyCode::Char('r'));
         assert!(matches!(v.handle_key(KeyCode::Char('s')), HarnessesAction::None), "s is shell");
+        assert!(v.message.as_deref().unwrap_or("").contains("already does something"));
+        v.handle_key(KeyCode::Char('r'));
+        assert!(matches!(v.handle_key(KeyCode::Char('1')), HarnessesAction::None));
         v.handle_key(KeyCode::Char('r'));
         assert_eq!(
-            saved(v.handle_key(KeyCode::Char('x'))),
-            vec![("c".into(), Harness::Claude), ("x".into(), Harness::Codex)],
+            saved(v.handle_key(KeyCode::Char('b'))),
+            vec![("c".into(), Harness::Claude), ("b".into(), Harness::Codex)],
         );
+    }
+
+    /// Giving Codex `c` swaps: Claude takes Codex's old key.
+    #[test]
+    fn taking_another_harness_key_swaps_the_two() {
+        let mut v = HarnessesView::with_installed(harness::default_bindings(), vec![true, true]);
+        v.handle_key(KeyCode::Char('j'));
+        v.handle_key(KeyCode::Char(' ')); // codex on, at o
+        v.handle_key(KeyCode::Char('r'));
+        assert_eq!(
+            saved(v.handle_key(KeyCode::Char('c'))),
+            vec![("o".into(), Harness::Claude), ("c".into(), Harness::Codex)],
+        );
+        assert!(v.message.as_deref().unwrap_or("").contains("Swapped"));
+    }
+
+    /// A harness that is off has no key to swap, so the displaced one moves
+    /// to the first free letter.
+    #[test]
+    fn an_off_harness_taking_a_key_moves_the_holder_to_a_free_one() {
+        let mut v = HarnessesView::with_installed(harness::default_bindings(), vec![true, true]);
+        v.handle_key(KeyCode::Char('j')); // codex, off
+        v.handle_key(KeyCode::Char('r'));
+        assert_eq!(
+            saved(v.handle_key(KeyCode::Char('c'))),
+            vec![("b".into(), Harness::Claude), ("c".into(), Harness::Codex)],
+        );
+    }
+
+    #[test]
+    fn a_configured_model_is_shown() {
+        let mut bindings = harness::default_bindings();
+        bindings.push(HarnessBinding { key: "o".into(), harness: Harness::Codex, model: Some("example-model".into()) });
+        let v = HarnessesView::with_installed(bindings, vec![true, true]);
+        assert!(screen(&v).contains("example-model"));
     }
 
     #[test]
@@ -250,18 +323,22 @@ mod tests {
         assert!(v.message.as_deref().unwrap_or("").contains("PATH"));
     }
 
-    #[test]
-    fn the_page_draws_every_harness() {
-        let v = HarnessesView::with_installed(harness::default_bindings(), vec![true, false]);
+    fn screen(v: &HarnessesView) -> String {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         terminal.draw(|f| v.render(f, f.area())).unwrap();
         let buf = terminal.backend().buffer().clone();
-        let screen: String = (0..30)
+        (0..30)
             .map(|y| (0..100).map(|x| buf.cell((x, y)).unwrap().symbol().to_string()).collect::<String>() + "\n")
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn the_page_draws_every_harness() {
+        let v = HarnessesView::with_installed(harness::default_bindings(), vec![true, false]);
+        let screen = screen(&v);
         assert!(screen.contains("Claude"), "{screen}");
         assert!(screen.contains("Codex"), "{screen}");
-        assert!(screen.contains("codex not on PATH"), "{screen}");
+        assert!(screen.contains("not on PATH"), "{screen}");
     }
 }
