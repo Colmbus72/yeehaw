@@ -727,17 +727,24 @@ pub fn typed_in_box(screen: &str) -> Option<String> {
     let rules: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| is_rule(l)).map(|(i, _)| i).collect();
     let (&bottom, &top) = (rules.last()?, rules.get(rules.len().checked_sub(2)?)?);
     let inside = &lines[top + 1..bottom];
+    // The prompt mark itself may be drawn gray, so find it with the faint
+    // text kept, then read what follows with the faint text dropped.
+    strip_sgr(inside.first()?, true).trim_start().strip_prefix('❯')?;
     let first = strip_sgr(inside.first()?, false);
-    let first = first.trim_start().strip_prefix('❯')?;
+    let first = first.trim_start();
+    let first = first.strip_prefix('❯').unwrap_or(first);
     let mut parts = vec![first.trim().to_string()];
     parts.extend(inside[1..].iter().map(|l| strip_sgr(l, false).trim().to_string()));
     Some(parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n"))
 }
 
-/// Drops ANSI colour codes, and with `keep_dim` false, the dim text too.
+/// Drops ANSI colour codes, and with `keep_dim` false, the faint text too:
+/// dim (SGR 2) or a gray foreground, which is how Claude Code draws the
+/// box's placeholder ("Try …"), dim in older versions and 256-colour gray
+/// from 2.1.353.
 fn strip_sgr(line: &str, keep_dim: bool) -> String {
     let mut out = String::new();
-    let mut dim = false;
+    let (mut dim, mut gray) = (false, false);
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' && chars.peek() == Some(&'[') {
@@ -746,13 +753,7 @@ fn strip_sgr(line: &str, keep_dim: bool) -> String {
             for p in chars.by_ref() {
                 if p.is_ascii_alphabetic() {
                     if p == 'm' {
-                        for n in params.split(';') {
-                            match n {
-                                "2" => dim = true,
-                                "" | "0" | "22" => dim = false,
-                                _ => {}
-                            }
-                        }
+                        apply_sgr(&params, &mut dim, &mut gray);
                     }
                     break;
                 }
@@ -760,11 +761,42 @@ fn strip_sgr(line: &str, keep_dim: bool) -> String {
             }
             continue;
         }
-        if keep_dim || !dim {
+        if keep_dim || !(dim || gray) {
             out.push(c);
         }
     }
     out
+}
+
+/// Updates the dim and gray-foreground state from one SGR parameter list.
+fn apply_sgr(params: &str, dim: &mut bool, gray: &mut bool) {
+    let ns: Vec<&str> = params.split(';').collect();
+    let num = |i: usize| ns.get(i).and_then(|n| n.parse::<u16>().ok());
+    let mut i = 0;
+    while i < ns.len() {
+        match ns[i] {
+            "" | "0" => (*dim, *gray) = (false, false),
+            "2" => *dim = true,
+            "22" => *dim = false,
+            "39" => *gray = false,
+            "90" => *gray = true,
+            "38" => match num(i + 1) {
+                Some(5) => {
+                    *gray = matches!(num(i + 2), Some(8 | 232..=255));
+                    i += 2;
+                }
+                Some(2) => {
+                    let (r, g, b) = (num(i + 2), num(i + 3), num(i + 4));
+                    *gray = r.is_some() && r == g && g == b;
+                    i += 4;
+                }
+                _ => {}
+            },
+            n if n.parse::<u16>().is_ok_and(|v| (30..=37).contains(&v) || (91..=97).contains(&v)) => *gray = false,
+            _ => {}
+        }
+        i += 1;
+    }
 }
 
 /// Whether the pane's signal has moved on from `before` (or left `waiting`)
@@ -922,6 +954,21 @@ mod tests {
     fn a_dim_suggestion_is_not_typing() {
         let s = screen("\x1b[39m❯ \x1b[2mTry\x1b[0m \x1b[2m\"create a util logging.py that…\"\x1b[0m");
         assert_eq!(typed_in_box(&s), Some(String::new()));
+    }
+
+    #[test]
+    fn a_gray_suggestion_is_not_typing() {
+        // Claude Code 2.1.353 draws the placeholder in 256-colour gray, not dim.
+        let s = screen("\x1b[39m❯ \x1b[38;5;240mTry \"create a util logging.py that…\"\x1b[39m");
+        assert_eq!(typed_in_box(&s), Some(String::new()));
+        let rgb = screen("\x1b[39m❯ \x1b[38;2;128;128;128mTry \"fix the build\"\x1b[39m");
+        assert_eq!(typed_in_box(&rgb), Some(String::new()));
+    }
+
+    #[test]
+    fn colored_typing_after_a_gray_mark_is_still_typing() {
+        assert_eq!(typed_in_box(&screen("\x1b[38;5;246m❯ \x1b[39mhello")), Some("hello".into()));
+        assert_eq!(typed_in_box(&screen("\x1b[39m❯ \x1b[38;5;174mpasted text\x1b[39m")), Some("pasted text".into()));
     }
 
     #[test]
