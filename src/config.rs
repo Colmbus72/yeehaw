@@ -787,8 +787,13 @@ pub fn get_livestock_for_barn(barn_name: &str) -> Vec<(Project, Livestock)> {
     // ranch, and the real name on an adopted one. A ranch is routinely
     // half-migrated — a project edited on another machine still carries
     // `barn: None` — so both spellings have to keep finding unpinned livestock.
+    // An unadopted ranch has no barn name yet, so the dashboard and the phone
+    // label this machine by its hostname (`this_machine_label`); that label
+    // is this machine too.
+    let this_barn = this_barn_name();
     let is_this_machine = target == LOCAL_BARN_NAME
-        || this_barn_name().as_deref() == Some(target.as_str());
+        || this_barn.as_deref() == Some(target.as_str())
+        || (this_barn.is_none() && short_hostname().as_deref() == Some(target.as_str()));
 
     let projects = load_projects();
     let mut result = Vec::new();
@@ -2887,6 +2892,23 @@ harnesses:
             crate::migrate::adopt_this_machine("imac").unwrap();
 
             assert_eq!(this_barn_name().as_deref(), Some("imac"));
+        });
+    }
+
+    /// Before adoption the dashboard and the phone label this machine by its
+    /// hostname, so that label has to find the unpinned livestock too.
+    #[test]
+    fn an_unadopted_ranch_finds_unpinned_livestock_under_its_hostname_label() {
+        testing::with_temp_ranch(|_| {
+            let Some(host) = short_hostname() else { return };
+            let mut p = bare_project("api");
+            p.livestock.push(bare_livestock("web"));
+            save_project(&mut p).unwrap();
+
+            assert!(this_barn_name().is_none());
+            assert_eq!(this_machine_label().as_deref(), Some(host.as_str()));
+            assert_eq!(get_livestock_for_barn(&host).len(), 1, "the label shown for this machine finds its livestock");
+            assert!(get_livestock_for_barn("some-other-barn").is_empty());
         });
     }
 
