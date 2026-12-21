@@ -815,10 +815,27 @@ impl GlobalDashboard {
     }
 }
 
+/// Is this window one of `project`'s sessions?
+///
+/// By its `@yeehaw_project` tag, which every session opener sets, the TUI and
+/// a cowpoke's `start_session` alike. The name is no guide: the TUI names a
+/// window `<project>-<harness>` with the project's spaces intact, while a
+/// cowpoke's names pass through `clean_name`, which turns them into hyphens,
+/// so `Juniper Hill` opens `Juniper-Hill-codex-…` and a prefix match
+/// never counts it. Untagged windows predate tagging; only they fall back to
+/// the name.
+fn belongs_to_project(w: &TmuxWindow, project: &str) -> bool {
+    if w.project.is_empty() {
+        w.name.starts_with(project)
+    } else {
+        w.project == project
+    }
+}
+
 fn build_project_items(projects: &[Project], windows: &[TmuxWindow], harnesses: &[HarnessKey]) -> Vec<ListItem> {
     projects.iter().map(|p| {
         let session_count = windows.iter()
-            .filter(|w| w.index > 0 && w.name.starts_with(&p.name))
+            .filter(|w| w.index > 0 && belongs_to_project(w, &p.name))
             .count();
         let meta = if session_count > 0 {
             Some(format!("{} session{}", session_count, if session_count > 1 { "s" } else { "" }))
@@ -1968,5 +1985,26 @@ mod tests {
 
         input(&mut dash, KeyCode::Esc);
         assert_eq!(dash.focused_barn_index(&barns), Some(0), "Esc brings every row back");
+    }
+
+    #[test]
+    fn project_sessions_count_by_tag_whatever_the_window_is_called() {
+        let tagged = |index, name: &str, project: &str| TmuxWindow {
+            project: project.into(),
+            ..win(index, name, "claude")
+        };
+        let windows = vec![
+            // The TUI's spelling and a cowpoke's, for one project.
+            tagged(1, "Juniper Hill-claude", "Juniper Hill"),
+            tagged(2, "Juniper-Hill-codex-pricing", "Juniper Hill"),
+            // A name that happens to start with the project's, tagged elsewhere.
+            tagged(3, "Juniper Hill-ish", "Other"),
+            // Untagged and older than tagging: the name is all there is.
+            win(4, "Juniper Hill-shell", "shell"),
+        ];
+        assert_eq!(
+            windows.iter().filter(|w| belongs_to_project(w, "Juniper Hill")).count(),
+            3
+        );
     }
 }

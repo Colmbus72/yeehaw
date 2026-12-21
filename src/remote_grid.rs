@@ -71,6 +71,14 @@ pub(crate) const FRAME_SENTINEL: &str = "\u{1}\u{2}YHFRAME\u{2}\u{1}";
 /// it into the wrong cell. Both sides skip window 0 and any line with no pane
 /// id, and nothing else.
 ///
+/// **5. Every tmux call passes `-u`.** sshd on macOS hands the remote command
+/// a bare `C` locale, and tmux 3.6 in a non-UTF-8 client prints every control
+/// character in `-F` output as `_`, the tab separators included. Each line then
+/// parses as a single field, and a Mac barn shows "no sessions" while its
+/// windows are all there. `-u` tells tmux the client is UTF-8 whatever the
+/// locale says, and keeps multibyte pane titles and captures intact as well.
+/// A Linux barn usually has `LANG` set to UTF-8 and never sees the problem.
+///
 /// `date +%s` rides at the head of the signals section because signal freshness
 /// must be judged against the barn's own clock. [`signals::read_signal`] drops
 /// anything older than five minutes; measured against the *local* clock, a barn
@@ -95,7 +103,7 @@ const FRAME_SCRIPT: &str = "\
     FMT=\"#{window_index}\t#{window_name}\t#{window_active}\t#{pane_id}\t#{pane_title}\t#{pane_current_command}\t#{window_activity}\t#{@yeehaw_type}\t#{@yeehaw_project}\t#{@yeehaw_barn}\"; \
     T=$(printf \"\\t\"); \
     while :; do \
-    W=$(tmux list-windows -t \"=yeehaw\" -F \"$FMT\" 2>/dev/null); \
+    W=$(tmux -u list-windows -t \"=yeehaw\" -F \"$FMT\" 2>/dev/null); \
     printf \"%s\\n\" \"$W\"; \
     printf \"\\001\\002YHSPLIT\\002\\001\\n\"; \
     printf \"%s\\n\" \"$W\" | while IFS= read -r L; do \
@@ -103,7 +111,7 @@ const FRAME_SCRIPT: &str = "\
     [ \"${L%%\"$T\"*}\" = \"0\" ] && continue; \
     R=${L#*\"$T\"}; R=${R#*\"$T\"}; R=${R#*\"$T\"}; P=${R%%\"$T\"*}; \
     [ -n \"$P\" ] || continue; \
-    tmux capture-pane -p -e -t \"$P\" 2>/dev/null | tail -n 40; \
+    tmux -u capture-pane -p -e -t \"$P\" 2>/dev/null | tail -n 40; \
     printf \"\\001\\002YHSEP\\002\\001\\n\"; \
     done; \
     printf \"\\001\\002YHSPLIT\\002\\001\\n\"; \
@@ -1385,6 +1393,9 @@ pub(crate) mod tests {
     /// *replaces* PATH outright. Anything set before the login shell starts is
     /// gone by the time the script runs — which is the same reason property 3
     /// exists.
+    ///
+    /// The stub behaves like tmux 3.6 under the `C` locale sshd gives a Mac:
+    /// without `-u`, its tab separators come out as `_` (property 5).
     fn barn_in_a_box(
         dir: &std::path::Path,
         window_lines: &str,
@@ -1397,8 +1408,9 @@ pub(crate) mod tests {
             "tmux",
             &format!(
                 "#!/bin/sh\n\
+                 U=; if [ \"$1\" = -u ]; then U=1; shift; fi\n\
                  case \"$1\" in\n\
-                 list-windows) cat {d}/windows.txt ;;\n\
+                 list-windows) if [ -n \"$U\" ]; then cat {d}/windows.txt; else tr '\\t' _ < {d}/windows.txt; fi ;;\n\
                  capture-pane) echo \"CAPTURED $5\" ;;\n\
                  *) exit 1 ;;\n\
                  esac\n",
@@ -1608,7 +1620,7 @@ pub(crate) mod tests {
             args[0], "-lc",
             "the stream must use a login shell, the same as the probe and the attach"
         );
-        for fragment in ["list-windows", "capture-pane", "tail -n 40", "date +%s", "YHFRAME", "sleep 1"] {
+        for fragment in ["tmux -u list-windows", "tmux -u capture-pane", "tail -n 40", "date +%s", "YHFRAME", "sleep 1"] {
             assert!(
                 args[1].contains(fragment),
                 "the script reached bash mangled — {fragment:?} missing"
