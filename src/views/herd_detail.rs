@@ -18,6 +18,18 @@ pub enum HerdAction {
     None,
     SelectLivestock(usize),
     SelectCritter(usize),
+    /// A workload one of the herd's ranch hands observed.
+    OpenObserved { ranchhand: String, workload: ObservedWorkload },
+}
+
+/// What a row in either panel stands for.
+#[derive(Debug, Clone, PartialEq)]
+enum Row {
+    /// A ranch hand's heading, or a managed service: nothing to open.
+    Inert,
+    /// The index of a hand-picked member in the herd's own list.
+    Pinned(usize),
+    Observed { ranchhand: String, workload: ObservedWorkload },
 }
 
 pub struct HerdDetailView {
@@ -57,8 +69,12 @@ impl HerdDetailView {
                     KeyCode::Char('j') | KeyCode::Down => self.livestock_state.select_next_selectable(&items),
                     KeyCode::Char('k') | KeyCode::Up => self.livestock_state.select_prev_selectable(&items),
                     KeyCode::Enter => {
-                        if let Some(&Some(idx)) = data.get(self.livestock_state.selected) {
-                            return HerdAction::SelectLivestock(idx);
+                        match data.get(self.livestock_state.selected).cloned() {
+                            Some(Row::Pinned(idx)) => return HerdAction::SelectLivestock(idx),
+                            Some(Row::Observed { ranchhand, workload }) => {
+                                return HerdAction::OpenObserved { ranchhand, workload };
+                            }
+                            _ => {}
                         }
                     }
                     _ => {}
@@ -70,8 +86,12 @@ impl HerdDetailView {
                     KeyCode::Char('j') | KeyCode::Down => self.critters_state.select_next_selectable(&items),
                     KeyCode::Char('k') | KeyCode::Up => self.critters_state.select_prev_selectable(&items),
                     KeyCode::Enter => {
-                        if let Some(&Some(idx)) = data.get(self.critters_state.selected) {
-                            return HerdAction::SelectCritter(idx);
+                        match data.get(self.critters_state.selected).cloned() {
+                            Some(Row::Pinned(idx)) => return HerdAction::SelectCritter(idx),
+                            Some(Row::Observed { ranchhand, workload }) => {
+                                return HerdAction::OpenObserved { ranchhand, workload };
+                            }
+                            _ => {}
                         }
                     }
                     _ => {}
@@ -185,9 +205,8 @@ fn workload_item(workload: &ObservedWorkload) -> ListItem {
 
 /// The livestock panel's rows: what was put in the herd by hand, then — under
 /// a heading per ranch hand — the user's own workloads each one observed. The
-/// second list is the index into `herd.livestock` a row stands for; `None` for
-/// a heading or an observed row.
-fn livestock_rows(project: &Project, herd: &Herd, observed: &[Observed]) -> (Vec<ListItem>, Vec<Option<usize>>) {
+/// second list is what each row stands for.
+fn livestock_rows(project: &Project, herd: &Herd, observed: &[Observed]) -> (Vec<ListItem>, Vec<Row>) {
     let mut items = Vec::new();
     let mut data = Vec::new();
 
@@ -203,7 +222,7 @@ fn livestock_rows(project: &Project, herd: &Herd, observed: &[Observed]) -> (Vec
             meta,
             ..Default::default()
         });
-        data.push(Some(i));
+        data.push(Row::Pinned(i));
     }
 
     for seen in observed {
@@ -212,10 +231,10 @@ fn livestock_rows(project: &Project, herd: &Herd, observed: &[Observed]) -> (Vec
             continue;
         }
         items.push(observed_heading(seen));
-        data.push(None);
+        data.push(Row::Inert);
         for workload in workloads {
             items.push(workload_item(workload));
-            data.push(None);
+            data.push(Row::Observed { ranchhand: seen.ranchhand.clone(), workload: workload.clone() });
         }
     }
 
@@ -224,7 +243,7 @@ fn livestock_rows(project: &Project, herd: &Herd, observed: &[Observed]) -> (Vec
 
 /// The critters panel's rows, as [`livestock_rows`]: hand-picked critters,
 /// then each ranch hand's other workloads and managed services.
-fn critter_rows(herd: &Herd, observed: &[Observed]) -> (Vec<ListItem>, Vec<Option<usize>>) {
+fn critter_rows(herd: &Herd, observed: &[Observed]) -> (Vec<ListItem>, Vec<Row>) {
     let mut items = Vec::new();
     let mut data = Vec::new();
 
@@ -236,7 +255,7 @@ fn critter_rows(herd: &Herd, observed: &[Observed]) -> (Vec<ListItem>, Vec<Optio
             meta: Some(cr.barn.clone()),
             ..Default::default()
         });
-        data.push(Some(i));
+        data.push(Row::Pinned(i));
     }
 
     for seen in observed {
@@ -245,10 +264,10 @@ fn critter_rows(herd: &Herd, observed: &[Observed]) -> (Vec<ListItem>, Vec<Optio
             continue;
         }
         items.push(observed_heading(seen));
-        data.push(None);
+        data.push(Row::Inert);
         for workload in workloads {
             items.push(workload_item(workload));
-            data.push(None);
+            data.push(Row::Observed { ranchhand: seen.ranchhand.clone(), workload: workload.clone() });
         }
         for service in &seen.services {
             items.push(ListItem {
@@ -257,7 +276,7 @@ fn critter_rows(herd: &Herd, observed: &[Observed]) -> (Vec<ListItem>, Vec<Optio
                 meta: Some(ranchhand::service_meta(service)),
                 ..Default::default()
             });
-            data.push(None);
+            data.push(Row::Inert);
         }
     }
 
@@ -300,7 +319,12 @@ mod tests {
         assert_eq!(labels[0], "web");
         assert!(labels[1].starts_with("── cluster, "), "{}", labels[1]);
         assert_eq!(labels[2], "api");
-        assert_eq!(data, [Some(0), None, None]);
+        assert_eq!(data[..2], [Row::Pinned(0), Row::Inert]);
+        assert!(
+            matches!(&data[2], Row::Observed { ranchhand, workload } if ranchhand == "cluster" && workload.name == "api"),
+            "{:?}",
+            data[2]
+        );
         assert!(!items[1].selectable());
         assert_eq!(items[2].meta.as_deref(), Some("2/2 • v1"));
     }
@@ -313,7 +337,9 @@ mod tests {
         let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(&labels[..1], ["nginx"]);
         assert_eq!(&labels[2..], ["cache", "main-db"]);
-        assert_eq!(data, [Some(0), None, None, None]);
+        assert_eq!(data[..2], [Row::Pinned(0), Row::Inert]);
+        assert!(matches!(&data[2], Row::Observed { workload, .. } if workload.name == "cache"));
+        assert_eq!(data[3], Row::Inert, "a managed service has nothing to open");
         assert_eq!(items[2].status, Some(ItemStatus::Error), "nothing ready of one wanted");
         assert_eq!(items[3].meta.as_deref(), Some("postgresql • db.example.com:5432"));
     }

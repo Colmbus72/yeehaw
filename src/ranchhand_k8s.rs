@@ -336,6 +336,44 @@ fn workloads_from(list: &serde_json::Value, private_registries: &[String]) -> Ve
         .collect()
 }
 
+/// `kubectl` pointed at the ranch hand's cluster.
+fn kubectl_prefix(config: &serde_yaml::Value) -> Result<String, String> {
+    let mut cmd = String::from("kubectl");
+    if let Some(kp) = config["kubeconfig_path"].as_str() {
+        cmd.push_str(&format!(" --kubeconfig={}", shell_escape(kp)));
+    }
+    cmd.push_str(&format!(" --context={}", shell_escape(context_of(config)?)));
+    Ok(cmd)
+}
+
+/// `<kind>/<name> -n <namespace>`: how kubectl is told which workload.
+fn workload_target(meta: &K8sLivestockMetadata) -> Result<String, String> {
+    match (&meta.kind, &meta.deployment) {
+        (Some(kind), Some(name)) => Ok(format!(
+            "{} -n {}",
+            shell_escape(&format!("{}/{}", kind.to_lowercase(), name)),
+            shell_escape(&meta.namespace)
+        )),
+        _ => Err("Not a workload a ranch hand observed".to_string()),
+    }
+}
+
+/// The command that prints a workload's last `lines` log lines.
+pub fn logs_command(config: &serde_yaml::Value, meta: &K8sLivestockMetadata, lines: u32) -> Result<String, String> {
+    Ok(format!(
+        "{} --request-timeout={} logs {} --tail={}",
+        kubectl_prefix(config)?,
+        REQUEST_TIMEOUT,
+        workload_target(meta)?,
+        lines
+    ))
+}
+
+/// The command that opens a shell inside one of a workload's pods.
+pub fn exec_command(config: &serde_yaml::Value, meta: &K8sLivestockMetadata) -> Result<String, String> {
+    Ok(format!("{} exec -it {} -- sh", kubectl_prefix(config)?, workload_target(meta)?))
+}
+
 /// Get available kubectl contexts
 pub fn get_kubectl_contexts(kubeconfig_path: Option<&str>) -> Result<Vec<String>, String> {
     let mut cmd_str = String::from("kubectl");
@@ -458,6 +496,32 @@ mod tests {
         assert_eq!((found[1].ready, found[1].desired, found[1].private), (0, 1, false));
         assert_eq!(found[1].image_tag, None);
         assert_eq!((found[2].ready, found[2].desired), (4, 5));
+    }
+
+    #[test]
+    fn logs_and_shell_address_the_workload_not_a_pod() {
+        let config = config("context: staging\nkubeconfig_path: /srv/kube/config");
+        let meta = K8sLivestockMetadata {
+            namespace: "web".into(),
+            pod_name: String::new(),
+            deployment: Some("api".into()),
+            image: "registry.example.com/api:v1".into(),
+            image_tag: Some("v1".into()),
+            kind: Some("Deployment".into()),
+        };
+        assert_eq!(
+            logs_command(&config, &meta, 50).unwrap(),
+            "kubectl --kubeconfig='/srv/kube/config' --context='staging' --request-timeout=10s \
+             logs 'deployment/api' -n 'web' --tail=50"
+        );
+        assert_eq!(
+            exec_command(&config, &meta).unwrap(),
+            "kubectl --kubeconfig='/srv/kube/config' --context='staging' exec -it 'deployment/api' -n 'web' -- sh"
+        );
+
+        // An entry an old import wrote names a pod and no kind: nothing to address.
+        let old = K8sLivestockMetadata { kind: None, ..meta };
+        assert!(logs_command(&config, &old, 50).is_err());
     }
 
     #[test]

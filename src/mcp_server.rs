@@ -32,8 +32,8 @@ Vocabulary maps to real things the user owns:\n\
 - Barns — servers / hosts. (\"the server\", \"production\", \"staging\" → look here.)\n\
 - Livestock — deployments / processes the user ships and runs on barns. (\"the API\", \"the app\", \"the worker\" → look here.)\n\
 - Critters — system-level processes that support livestock (MySQL, php-fpm, nginx, redis, etc.). (\"the database\", \"the web server\", \"the queue\" → look here.)\n\
-- Herds — groups of related livestock (a service tier, an environment).\n\
-- Ranch Hands — infrastructure automation runners (k8s, terraform); discover and sync resources from them.\n\
+- Herds — environments (staging, prod): the livestock and critters that run together. get_herd shows what was put in one by hand and what its ranch hands last observed running there, with when.\n\
+- Ranch Hands — read-only observers of a Kubernetes cluster or a Terraform state. sync_ranchhand makes one look again and reports what changed. Yeehaw reads infrastructure, it does not apply it: what the user wrote is their intent, what a ranch hand observed is the current state, and trails are how things change.\n\
 - Worms — scheduled jobs / cron triggers.\n\
 - Trails — multi-step automations the user has saved.\n\n\
 Start with list_projects or list_barns in any task that touches the user's own systems. get_project gives a project's livestock and its wiki section titles; read only the sections you need with get_wiki_section. The yeehaw-project-setup prompt is available for configuring a new project's metadata and wiki.\n\n\
@@ -119,12 +119,14 @@ struct RemoveLivestockParams {
 struct ReadLogsParams {
     /// Project name
     project: String,
-    /// Livestock name
+    /// Livestock name, or the name of a workload a ranch hand observed
     livestock: String,
     /// Last N lines (default: 100)
     lines: Option<u32>,
     /// Grep pattern to filter logs
     pattern: Option<String>,
+    /// For an observed workload that runs in more than one herd: which one
+    herd: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -779,7 +781,7 @@ impl YeehawServer {
         }
     }
 
-    #[tool(description = "Read log files from a livestock deployment")]
+    #[tool(description = "Read logs from a livestock deployment, or from a workload a ranch hand observed (named as get_herd lists it; pass herd if it runs in several)")]
     async fn read_livestock_logs(&self, params: Parameters<ReadLogsParams>) -> Result<CallToolResult, McpError> {
         let p = params.0;
         let project = match find_project(&p.project) {
@@ -788,7 +790,15 @@ impl YeehawServer {
         };
         let livestock = match project.livestock.iter().find(|l| l.name == p.livestock) {
             Some(l) => l,
-            None => return err_text(&format!("Livestock '{}' not found", p.livestock)),
+            // Not one of the project's own: perhaps something a ranch hand
+            // observed running, whose logs kubectl has.
+            None => {
+                let lines = p.lines.unwrap_or(100);
+                return match read_observed_logs(&project.name, &p.livestock, p.herd.as_deref(), lines, p.pattern.as_deref()) {
+                    Ok(output) => ok_text(&cap_log_output(output)),
+                    Err(e) => err_text(&e),
+                };
+            }
         };
         let log_path = match &livestock.log_path {
             Some(lp) => lp.clone(),
@@ -1441,10 +1451,13 @@ impl YeehawServer {
             created_at: None,
             updated_at: None,
         };
-        match config::create_ranchhand(&mut rh) {
-            Ok(()) => ok_json(&rh),
-            Err(e) => err_text(&format!("Failed: {}", e)),
+        if let Err(e) = config::create_ranchhand(&mut rh) {
+            return err_text(&format!("Failed: {}", e));
         }
+        if let Err(e) = ranchhand::ensure_cluster_barn(&rh) {
+            return err_text(&format!("Ranch hand '{}' was created, but no barn could be made for its cluster: {}", rh.name, e));
+        }
+        ok_json(&rh)
     }
 
     #[tool(description = "Update a ranch hand's config or herd")]
@@ -1463,10 +1476,13 @@ impl YeehawServer {
         if let Some(herd) = p.herd {
             rh.herd = herd;
         }
-        match config::save_ranchhand(&mut rh) {
-            Ok(()) => ok_json(&rh),
-            Err(e) => err_text(&format!("Failed: {}", e)),
+        if let Err(e) = config::save_ranchhand(&mut rh) {
+            return err_text(&format!("Failed: {}", e));
         }
+        if let Err(e) = ranchhand::ensure_cluster_barn(&rh) {
+            return err_text(&format!("Ranch hand '{}' was updated, but no barn could be made for its cluster: {}", rh.name, e));
+        }
+        ok_json(&rh)
     }
 
     #[tool(description = "Delete a ranch hand")]
@@ -1833,6 +1849,38 @@ impl ServerHandler for YeehawServer {
 ///
 /// The `--` stops grep from reading a pattern like `-r` as an option; quoting
 /// alone makes the value one word but says nothing about how grep parses it.
+/// Logs of a workload one of the project's ranch hands observed, by name.
+/// Refuses a name that runs in several herds until one is chosen: staging's
+/// logs handed over as prod's is worse than a question.
+fn read_observed_logs(project: &str, name: &str, herd: Option<&str>, lines: u32, pattern: Option<&str>) -> Result<String, String> {
+    let found: Vec<(types::RanchHand, types::ObservedWorkload)> = config::load_ranchhands_for_project(project)
+        .into_iter()
+        .filter(|rh| herd.map_or(true, |h| rh.herd == h))
+        .flat_map(|rh| {
+            let workloads = config::load_observed(&rh.name).map(|o| o.workloads).unwrap_or_default();
+            workloads.into_iter().filter(|w| w.name == name).map(move |w| (rh.clone(), w))
+        })
+        .collect();
+    match found.as_slice() {
+        [] => Err(format!("Livestock '{}' not found", name)),
+        [(rh, workload)] => {
+            let livestock = ranchhand::as_livestock(rh, workload);
+            let command = ranchhand::logs_command(&livestock, lines)
+                .unwrap_or_else(|| Err(format!("'{}' has no logs to read", name)))?;
+            ranchhand::run(&append_grep(command, pattern))
+        }
+        several => Err(format!(
+            "'{}' runs in more than one place ({}). Pass herd to choose",
+            name,
+            several
+                .iter()
+                .map(|(rh, w)| format!("herd {}, namespace {}", rh.herd, w.namespace))
+                .collect::<Vec<_>>()
+                .join("; ")
+        )),
+    }
+}
+
 fn append_grep(base: String, pattern: Option<&str>) -> String {
     match pattern {
         Some(pat) => format!("{} | grep -i -- {}", base, crate::tmux::single_quote(pat)),
@@ -2139,6 +2187,7 @@ mod tests {
                     livestock: "web".into(),
                     lines: None,
                     pattern: None,
+                    herd: None,
                 },
             ))))
         };

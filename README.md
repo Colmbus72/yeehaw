@@ -68,7 +68,7 @@ Prefer Codex? Press `a` (agents) on the dashboard and switch it on: `o` (or any 
     __/ `_(__
    '-..,__..-`
      @ *Y*|
-     |  - |         Ranch Hands - Sync infrastructure from Kubernetes or Terraform.
+     |  - |         Ranch Hands - Observe what runs in Kubernetes or Terraform.
   ___'_..'.._
  /   \_\'/_| \
 ```
@@ -89,7 +89,9 @@ Prefer Codex? Press `a` (agents) on the dashboard and switch it on: `o` (or any 
 
 **Projects**       Organize codebases with per-project wikis and deployment tracking
 
-**Herds**          Group related livestock and critters across barns
+**Herds**          Environments: what you put in one, and what its ranch hands see running
+
+Yeehaw reads your infrastructure; it does not apply it. What you write by hand is your intent, what a ranch hand observes is the current state, and trails are how you change things.
 
 ## Keybindings
 

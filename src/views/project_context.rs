@@ -772,8 +772,8 @@ impl ProjectContextView {
         match self.input_mode {
             InputMode::NewRhType => {
                 self.render_provider_select(frame, area, "Ranch Hand Type", &[
-                    ("Terraform", "Sync infrastructure from Terraform state"),
-                    ("Kubernetes", "Sync resources from K8s cluster"),
+                    ("Terraform", "Observe the services in a Terraform state"),
+                    ("Kubernetes", "Observe the workloads in a K8s cluster"),
                 ], self.new_rh_type, "Step 2/4");
                 return;
             }

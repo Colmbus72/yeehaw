@@ -1593,7 +1593,12 @@ fn apply_project_action(app: &mut App, project: Project, action: ProjectAction) 
                     updated_at: None,
                 };
                 match config::create_ranchhand(&mut rh) {
-                    Ok(()) => { app.reload(); }
+                    Ok(()) => {
+                        if let Err(e) = crate::ranchhand::ensure_cluster_barn(&rh) {
+                            app.error = Some(format!("No barn could be made for the cluster: {}", e));
+                        }
+                        app.reload();
+                    }
                     Err(e) => { app.error = Some(format!("Failed to create ranchhand: {}", e)); }
                 }
             }
@@ -1842,7 +1847,17 @@ fn handle_livestock_detail_input(app: &mut App, key: KeyCode) {
         let trails = config::load_trails_for_livestock(&livestock);
         let trails_count = trails.len();
 
-        let action = app.livestock_view.handle_input(key, &project, &livestock, session_count, trails_count);
+        // A workload a ranch hand observed is not the user's to edit: it has
+        // logs and a shell, and the rest of the view's keys do nothing.
+        let action = if crate::ranchhand::observer_of(&livestock).is_some() {
+            match key {
+                KeyCode::Char('l') => LivestockAction::OpenLogs,
+                KeyCode::Char('s') => LivestockAction::OpenShell,
+                _ => LivestockAction::None,
+            }
+        } else {
+            app.livestock_view.handle_input(key, &project, &livestock, session_count, trails_count)
+        };
         apply_livestock_action(app, project, livestock, source, source_barn, action);
     }
 }
@@ -1883,6 +1898,19 @@ fn apply_livestock_action(
             LivestockAction::OpenShell => {
                 let barn = barn_for_livestock(&livestock, &app.barns, source_barn.as_ref());
                 let window_name = format!("{}-{}", project.name, livestock.name);
+                // An observed workload is reached with kubectl, not over ssh.
+                if let Some(command) = crate::ranchhand::shell_command(&livestock) {
+                    let opened = command
+                        .and_then(|c| tmux::create_command_window(&window_name, &c).map_err(|e| e.to_string()));
+                    match opened {
+                        Ok(idx) => {
+                            tmux::set_window_scope(idx, &project.name, config::resolve_livestock_barn(&livestock));
+                            tmux::switch_to_window(idx);
+                        }
+                        Err(e) => app.error = Some(format!("Shell failed: {}", e)),
+                    }
+                    return;
+                }
                 if let Some(barn) = barn {
                     // "Is this the machine I am running on?" — and here it can
                     // genuinely be: `source_barn` is the barn the user reached
@@ -2100,6 +2128,18 @@ fn handle_herd_detail_input(app: &mut App, key: KeyCode) {
                             source_barn: None,
                         });
                     }
+                }
+            }
+            // Opened as a livestock, built on the spot from what was observed.
+            HerdAction::OpenObserved { ranchhand, workload } => {
+                if let Some(rh) = config::load_ranchhands().into_iter().find(|r| r.name == ranchhand) {
+                    app.livestock_view = LivestockDetailView::new();
+                    app.navigate(AppView::Livestock {
+                        project: project.clone(),
+                        livestock: crate::ranchhand::as_livestock(&rh, &workload),
+                        source: "herd".to_string(),
+                        source_barn: None,
+                    });
                 }
             }
             HerdAction::SelectCritter(idx) => {

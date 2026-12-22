@@ -551,6 +551,26 @@ pub fn create_ssh_window(window_name: &str, barn: &Barn, remote_path: &str) -> R
     Ok(idx)
 }
 
+/// A window running `command`: a shell that is neither local nor over ssh,
+/// such as `kubectl exec` into a workload. The caller quotes the command.
+pub fn create_command_window(window_name: &str, command: &str) -> Result<u32> {
+    let output = Command::new("tmux")
+        .args([
+            "new-window", "-a",
+            "-P", "-F", "#{window_index}",
+            "-t", YEEHAW_SESSION,
+            "-n", window_name,
+            command,
+        ])
+        .output()
+        .context("Failed to create window")?;
+
+    let idx = parse_new_window_index(&output, "shell")?;
+
+    set_window_type(idx, "ssh");
+    Ok(idx)
+}
+
 /// The `claude` invocation every Yeehaw-launched session starts from, before
 /// each caller appends its own tail (`-p <prompt>`, `--append-system-prompt <ctx>`).
 ///

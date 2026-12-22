@@ -453,7 +453,7 @@ mod tests {
             connection_type: Some("kubernetes".into()),
             connection_config: Some(crate::types::K8sBarnConnectionConfig {
                 context: "minikube".into(),
-                node: "pi".into(),
+                node: Some("pi".into()),
             }),
             connectable: Some(true),
             color: Some("#5fc28a".into()),

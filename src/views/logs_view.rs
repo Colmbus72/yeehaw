@@ -25,6 +25,18 @@ impl LogsView {
     }
 
     fn load_logs(&mut self, livestock: &Livestock, source_barn: Option<&Barn>) {
+        // A workload a ranch hand observed has no log file: kubectl has them.
+        if let Some(command) = crate::ranchhand::logs_command(livestock, 200) {
+            match command.and_then(|c| crate::ranchhand::run(&c)) {
+                Ok(content) => {
+                    self.lines = content.lines().map(|l| l.to_string()).collect();
+                    self.scroll_offset = self.lines.len().saturating_sub(20);
+                }
+                Err(e) => self.error = Some(format!("kubectl: {}", e)),
+            }
+            return;
+        }
+
         let log_path = match &livestock.log_path {
             Some(p) => p.clone(),
             None => {

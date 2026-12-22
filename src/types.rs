@@ -254,10 +254,18 @@ pub struct Livestock {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct K8sLivestockMetadata {
     pub namespace: String,
+    /// Only on entries an old import wrote, which were one per pod.
+    #[serde(default)]
     pub pod_name: String,
+    /// The workload's name.
     pub deployment: Option<String>,
     pub image: String,
     pub image_tag: Option<String>,
+    /// `Deployment`, `StatefulSet` or `DaemonSet`. Set only on a livestock
+    /// built from what a ranch hand observed (`ranchhand::as_livestock`), and
+    /// what marks it as one: such a livestock is never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 // ============================================================================
@@ -344,7 +352,10 @@ impl Default for Barn {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct K8sBarnConnectionConfig {
     pub context: String,
-    pub node: String,
+    /// Only on barns an old import wrote, one per cluster node. A barn that
+    /// stands for the whole cluster has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
 }
 
 // ============================================================================

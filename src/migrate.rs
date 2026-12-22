@@ -1,5 +1,5 @@
 //! One-time migrations of the on-disk config store: branding this machine as
-//! a named barn.
+//! a named barn, and clearing out what ranch hands used to import.
 
 use std::fs;
 
@@ -238,6 +238,165 @@ pub fn adopt_this_machine(name: &str) -> Result<AdoptionReport> {
     }
 
     Ok(report)
+}
+
+/// What [`drop_ranchhand_imports`] actually changed.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ImportCleanup {
+    /// Where the copy of the ranch from before the cleanup is. `None` when
+    /// nothing needed removing, so nothing was copied.
+    pub backup: Option<std::path::PathBuf>,
+    pub livestock_removed: usize,
+    pub herd_refs_removed: usize,
+    pub barns_removed: Vec<String>,
+    /// Imported barns left alone because someone added a critter to them.
+    pub barns_kept: Vec<String>,
+    pub cluster_barns_created: Vec<String>,
+    /// Ranch hands whose cluster could not be given a barn, and why.
+    pub cluster_barns_failed: Vec<String>,
+}
+
+fn is_imported(source: &Option<String>) -> bool {
+    source.as_deref().is_some_and(|s| s.starts_with(crate::ranchhand::SOURCE_PREFIX))
+}
+
+/// Removes everything ranch hands copied into projects and barns back when a
+/// sync imported: one livestock per pod, one barn per cluster node, the shared
+/// barn of Terraform critters, and the herd entries naming them. A ranch hand
+/// now keeps what it sees in its own snapshot, so those copies are stale
+/// leftovers nothing will ever refresh.
+///
+/// Only what carries a `ranchhand:` source tag is removed. Anything a person
+/// wrote has no tag and is not touched, and a tagged barn that has since been
+/// given a critter by hand is kept and reported. Ranch hands and herds stay;
+/// each Kubernetes ranch hand's cluster gets its one barn.
+///
+/// Idempotent, and a ranch with nothing imported is left byte-for-byte alone.
+///
+/// **Opt-in.** Only `yeehaw ranchhands cleanup` calls this.
+///
+/// # Before anything is removed
+///
+/// - it bails, writing nothing, if any project or barn file failed to parse:
+///   a cleanup that skips a file it cannot read leaves that file's imports
+///   behind while reporting the ranch clean;
+/// - `projects/`, `barns/` and `ranchhands/` are copied to a dated directory
+///   under `backups/`.
+pub fn drop_ranchhand_imports() -> Result<ImportCleanup> {
+    let projects = config::load_projects_checked();
+    let barns = config::load_barns_checked();
+    let unreadable: Vec<String> = projects
+        .errors
+        .iter()
+        .chain(barns.errors.iter())
+        .map(|e| format!("  {}: {}", e.path.display(), e.message))
+        .collect();
+    if !unreadable.is_empty() {
+        anyhow::bail!(
+            "refusing to clean up: {} file(s) could not be read, and skipping them would \
+             leave their imports behind. Fix or remove these, then re-run:\n{}",
+            unreadable.len(),
+            unreadable.join("\n")
+        );
+    }
+
+    let mut report = ImportCleanup::default();
+
+    let mut doomed_barns: Vec<String> = Vec::new();
+    for barn in barns.items.iter().filter(|b| is_imported(&b.source)) {
+        if barn.critters.iter().all(|c| is_imported(&c.source)) {
+            doomed_barns.push(barn.name.clone());
+        } else {
+            report.barns_kept.push(barn.name.clone());
+        }
+    }
+    let has_imports = !doomed_barns.is_empty()
+        || projects.items.iter().any(|p| p.livestock.iter().any(|l| is_imported(&l.source)));
+
+    if has_imports {
+        report.backup = Some(back_up_before_cleanup()?);
+    }
+
+    for listed in &projects.items {
+        // Locked and re-read inside the lock, for the reasons spelled out in
+        // `adopt_this_machine`.
+        let _guard = crate::store::lock_entity(&config::projects_dir(), &listed.name)?;
+
+        let path = config::projects_dir().join(format!("{}.yaml", listed.name));
+        let content = match fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to re-read project '{}'", listed.name))
+            }
+        };
+        let mut project: Project = serde_yaml::from_str(&content)
+            .with_context(|| format!("project '{}' stopped parsing mid-cleanup", listed.name))?;
+
+        let before = project.livestock.len();
+        project.livestock.retain(|l| !is_imported(&l.source));
+        let removed = before - project.livestock.len();
+        report.livestock_removed += removed;
+
+        // A herd entry goes when what it named went: a livestock this just
+        // removed (or one an earlier import already dropped), or a critter on
+        // a barn about to be deleted. Only in a project that had imports — a
+        // herd in any other project is none of this cleanup's business.
+        let mut refs_removed = 0;
+        if removed > 0 || project.herds.iter().any(|h| h.critters.iter().any(|c| doomed_barns.contains(&c.barn))) {
+            let names: Vec<String> = project.livestock.iter().map(|l| l.name.clone()).collect();
+            for herd in project.herds.iter_mut() {
+                let had = herd.livestock.len() + herd.critters.len();
+                herd.livestock.retain(|name| names.contains(name));
+                herd.critters.retain(|c| !doomed_barns.contains(&c.barn));
+                refs_removed += had - herd.livestock.len() - herd.critters.len();
+            }
+        }
+        report.herd_refs_removed += refs_removed;
+
+        // Only the projects that actually changed: `save_project` stamps.
+        if removed > 0 || refs_removed > 0 {
+            config::save_project(&mut project)?;
+        }
+    }
+
+    for name in doomed_barns {
+        if config::delete_barn(&name)? {
+            report.barns_removed.push(name);
+        }
+    }
+
+    for ranchhand in config::load_ranchhands() {
+        match crate::ranchhand::ensure_cluster_barn(&ranchhand) {
+            Ok(Some(barn)) => report.cluster_barns_created.push(barn),
+            Ok(None) => {}
+            Err(e) => report.cluster_barns_failed.push(format!("{}: {}", ranchhand.name, e)),
+        }
+    }
+
+    Ok(report)
+}
+
+/// Copies the three directories a cleanup edits to
+/// `backups/before-ranchhand-cleanup-<time>/` and returns that path.
+fn back_up_before_cleanup() -> Result<std::path::PathBuf> {
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let backup = config::yeehaw_dir().join("backups").join(format!("before-ranchhand-cleanup-{}", stamp));
+    for dir in [config::projects_dir(), config::barns_dir(), config::ranchhands_dir()] {
+        let Some(name) = dir.file_name() else { continue };
+        let target = backup.join(name);
+        fs::create_dir_all(&target).with_context(|| format!("failed to create {}", target.display()))?;
+        for entry in fs::read_dir(&dir).with_context(|| format!("failed to read {}", dir.display()))? {
+            let path = entry?.path();
+            if path.is_file() {
+                if let Some(file) = path.file_name() {
+                    fs::copy(&path, target.join(file))
+                        .with_context(|| format!("failed to back up {}", path.display()))?;
+                }
+            }
+        }
+    }
+    Ok(backup)
 }
 
 #[cfg(test)]
@@ -614,5 +773,194 @@ mod tests {
             Some("imac"),
             "the migration still has to do its own job"
         );
+    }
+
+    // === ranch hand import cleanup =========================================
+
+    /// A ranch as the old import left it: one project with its own livestock
+    /// and two generations of imported pods, node barns, the shared Terraform
+    /// barn, a real barn, and a herd naming a mix of them.
+    fn imported_ranch() {
+        let write = |dir: std::path::PathBuf, name: &str, yaml: &str| {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("{name}.yaml")), yaml).unwrap();
+        };
+        write(config::projects_dir(), "api", "\
+name: api
+path: /srv/api
+livestock:
+- name: web
+  path: /srv/api/web
+- name: api-5d4f-abcde
+  path: /var/run/containers/api-5d4f-abcde
+  barn: node-a.cluster.internal
+  source: ranchhand:staging-cluster
+  k8s_metadata: {namespace: staging, pod_name: api-5d4f-abcde, deployment: api, image: 'registry.example.com/api:v2', image_tag: v2}
+herds:
+- name: staging
+  livestock: [web, api-5d4f-abcde, api-77aa-older]
+  critters:
+  - {barn: terraform-managed, critter: staging-db}
+  - {barn: pi, critter: nginx}
+");
+        write(config::projects_dir(), "site", "\
+name: site
+path: /srv/site
+livestock:
+- name: blog
+  path: /srv/site/blog
+herds:
+- name: live
+  livestock: [blog, never-existed]
+");
+        write(config::barns_dir(), "node-a.cluster.internal", "\
+name: node-a.cluster.internal
+host: 10.0.0.11
+source: ranchhand:staging-cluster
+connection_type: kubernetes
+connection_config: {context: staging, node: node-a.cluster.internal}
+connectable: false
+critters: []
+");
+        write(config::barns_dir(), "terraform-managed", "\
+name: terraform-managed
+source: ranchhand:staging-db
+connection_type: terraform
+connectable: false
+critters:
+- {name: staging-db, service: postgresql, source: 'ranchhand:staging-db', endpoint: db.example.com, port: 5432}
+");
+        write(config::barns_dir(), "pi", "\
+name: pi
+host: 192.0.2.10
+user: deploy
+critters:
+- {name: nginx, service: nginx}
+");
+        write(config::ranchhands_dir(), "staging-cluster", "\
+name: staging-cluster
+project: api
+type: kubernetes
+config: {context: staging}
+sync_settings: {auto_sync: false}
+herd: staging
+");
+        write(config::ranchhands_dir(), "staging-db", "\
+name: staging-db
+project: api
+type: terraform
+config: {backend: local, local_path: /srv/infra/terraform.tfstate}
+sync_settings: {auto_sync: false}
+herd: staging
+resource_mappings:
+- {resource_id: aws_db_instance.main, herd_name: staging}
+");
+    }
+
+    #[test]
+    fn cleanup_removes_what_was_imported_and_nothing_a_person_wrote() {
+        let _ranch = crate::testing::temp_ranch();
+        imported_ranch();
+
+        let report = drop_ranchhand_imports().unwrap();
+
+        assert_eq!(report.livestock_removed, 1);
+        assert_eq!(report.herd_refs_removed, 3, "the removed pod, the long-gone pod, the Terraform critter");
+        let mut removed = report.barns_removed.clone();
+        removed.sort();
+        assert_eq!(removed, ["node-a.cluster.internal", "terraform-managed"]);
+        assert_eq!(report.cluster_barns_created, ["staging-cluster"]);
+        assert!(report.barns_kept.is_empty() && report.cluster_barns_failed.is_empty());
+
+        let api = config::load_projects().into_iter().find(|p| p.name == "api").unwrap();
+        assert_eq!(api.livestock.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["web"]);
+        let herd = &api.herds[0];
+        assert_eq!(herd.livestock, ["web"]);
+        assert_eq!(herd.critters.len(), 1);
+        assert_eq!(herd.critters[0].barn, "pi");
+
+        let mut barns: Vec<String> = config::load_barns()
+            .into_iter()
+            .filter(|b| !config::is_local_barn(b))
+            .map(|b| b.name)
+            .collect();
+        barns.sort();
+        assert_eq!(barns, ["pi", "staging-cluster"]);
+        assert_eq!(config::load_ranchhands().len(), 2, "ranch hands are kept");
+    }
+
+    /// The project with no imports is not rewritten, dangling herd entry and
+    /// all: it was never this cleanup's to judge.
+    #[test]
+    fn cleanup_leaves_a_project_with_no_imports_byte_for_byte_alone() {
+        let _ranch = crate::testing::temp_ranch();
+        imported_ranch();
+        let path = config::projects_dir().join("site.yaml");
+        let before = fs::read_to_string(&path).unwrap();
+
+        drop_ranchhand_imports().unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn cleanup_copies_the_ranch_aside_first() {
+        let _ranch = crate::testing::temp_ranch();
+        imported_ranch();
+        let original = fs::read_to_string(config::projects_dir().join("api.yaml")).unwrap();
+
+        let report = drop_ranchhand_imports().unwrap();
+
+        let backup = report.backup.expect("something was removed, so something was copied");
+        assert!(backup.starts_with(config::yeehaw_dir().join("backups")));
+        assert_eq!(fs::read_to_string(backup.join("projects/api.yaml")).unwrap(), original);
+        assert!(backup.join("barns/terraform-managed.yaml").exists());
+        assert!(backup.join("ranchhands/staging-db.yaml").exists());
+    }
+
+    #[test]
+    fn cleanup_twice_changes_nothing_the_second_time() {
+        let _ranch = crate::testing::temp_ranch();
+        imported_ranch();
+        drop_ranchhand_imports().unwrap();
+        let after_first = fs::read_to_string(config::projects_dir().join("api.yaml")).unwrap();
+
+        let second = drop_ranchhand_imports().unwrap();
+
+        assert_eq!(second, ImportCleanup::default());
+        assert_eq!(fs::read_to_string(config::projects_dir().join("api.yaml")).unwrap(), after_first);
+    }
+
+    /// A node barn someone has since put a critter of their own on is theirs
+    /// now: kept, and said so.
+    #[test]
+    fn cleanup_keeps_an_imported_barn_that_holds_a_hand_added_critter() {
+        let _ranch = crate::testing::temp_ranch();
+        imported_ranch();
+        fs::write(
+            config::barns_dir().join("node-a.cluster.internal.yaml"),
+            "name: node-a.cluster.internal\nsource: ranchhand:staging-cluster\n\
+             critters:\n- {name: exporter, service: node-exporter}\n",
+        )
+        .unwrap();
+
+        let report = drop_ranchhand_imports().unwrap();
+
+        assert_eq!(report.barns_kept, ["node-a.cluster.internal"]);
+        assert_eq!(report.barns_removed, ["terraform-managed"]);
+        assert!(config::barns_dir().join("node-a.cluster.internal.yaml").exists());
+    }
+
+    #[test]
+    fn cleanup_refuses_while_a_file_cannot_be_read() {
+        let _ranch = crate::testing::temp_ranch();
+        imported_ranch();
+        fs::write(config::barns_dir().join("broken.yaml"), "name: [unterminated").unwrap();
+
+        let err = drop_ranchhand_imports().unwrap_err().to_string();
+
+        assert!(err.contains("broken.yaml"), "{err}");
+        assert!(config::barns_dir().join("terraform-managed.yaml").exists(), "nothing may be removed");
+        assert!(!config::yeehaw_dir().join("backups").exists());
     }
 }

@@ -450,6 +450,10 @@ fn handle_subcommands(args: &[String]) -> bool {
             handle_brand_subcommand(args);
             true
         }
+        Some("ranchhands") => {
+            handle_ranchhands_subcommand(args);
+            true
+        }
         Some("sync") => {
             if let Err(e) = sync::engine::run_cli(&args[2..]) {
                 eprintln!("\x1b[31mError:\x1b[0m {}", e);
@@ -590,6 +594,49 @@ fn handle_brand_subcommand(args: &[String]) {
                     report.projects_touched.len()
                 );
             }
+        }
+        Err(e) => {
+            eprintln!("\x1b[31mError:\x1b[0m {:#}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn handle_ranchhands_subcommand(args: &[String]) {
+    if args.get(2).map(|s| s.as_str()) != Some("cleanup") {
+        println!("Usage: yeehaw ranchhands cleanup");
+        println!();
+        println!("Removes what ranch hands used to copy into projects and barns: one livestock");
+        println!("per pod, one barn per cluster node, and Terraform critters. Ranch hands now");
+        println!("keep what they see in their own snapshot. Anything you wrote is left alone,");
+        println!("and projects, barns and ranch hands are copied under backups/ first.");
+        return;
+    }
+    match migrate::drop_ranchhand_imports() {
+        Ok(report) => {
+            match &report.backup {
+                Some(backup) => println!("Backed up to {}", backup.display()),
+                None => println!("Nothing imported was found."),
+            }
+            if report.livestock_removed > 0 {
+                println!("  removed {} imported livestock", report.livestock_removed);
+            }
+            if report.herd_refs_removed > 0 {
+                println!("  removed {} herd entries that named them", report.herd_refs_removed);
+            }
+            for barn in &report.barns_removed {
+                println!("  removed barn '{}'", barn);
+            }
+            for barn in &report.barns_kept {
+                println!("  kept barn '{}': it holds a critter that was added by hand", barn);
+            }
+            for barn in &report.cluster_barns_created {
+                println!("  created barn '{}' for its cluster", barn);
+            }
+            for failure in &report.cluster_barns_failed {
+                println!("  could not create a cluster barn for {}", failure);
+            }
+            println!("Press s on a ranch hand, or ask Claude to sync it, to observe again.");
         }
         Err(e) => {
             eprintln!("\x1b[31mError:\x1b[0m {:#}", e);

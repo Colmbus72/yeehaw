@@ -132,8 +132,16 @@ fn detail_lines(livestock: &Livestock, project_name: &str) -> Vec<Line<'static>>
             Span::styled(livestock.name.clone(), Style::default().fg(BRAND_COLOR).add_modifier(Modifier::BOLD)),
         ]),
         Line::from(vec![label(" Project: "), value(project_name.to_string())]),
-        Line::from(vec![label(" Path:    "), value(livestock.path.clone())]),
     ];
+    // A workload a ranch hand observed has no checkout to point at; what it
+    // has is an image and a namespace.
+    match livestock.k8s_metadata.as_ref().filter(|meta| meta.kind.is_some()) {
+        Some(meta) => {
+            lines.push(Line::from(vec![label(" Image:   "), value(meta.image.clone())]));
+            lines.push(Line::from(vec![label(" Runs in: "), value(meta.namespace.clone())]));
+        }
+        None => lines.push(Line::from(vec![label(" Path:    "), value(livestock.path.clone())])),
+    }
 
     // Only livestock that lives somewhere else gets a `Barn:` row. A livestock
     // on this machine never had one, and adoption renaming it from `None` to
