@@ -2,6 +2,7 @@ use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
 
 use crate::types::RanchHand;
+use crate::views::livestock_detail::format_time_ago;
 
 // Peru/tan color to match Node version
 const COWBOY_COLOR: Color = Color::Rgb(205, 133, 63);
@@ -16,7 +17,8 @@ const COWBOY_ART: &[&str] = &[
     r"  /   \_\'/_| \",
 ];
 
-pub fn render_ranchhand_header(frame: &mut Frame, area: Rect, ranchhand: &RanchHand) {
+/// `observed_at` is when the ranch hand last looked, if it ever has here.
+pub fn render_ranchhand_header(frame: &mut Frame, area: Rect, ranchhand: &RanchHand, observed_at: Option<&str>) {
     let mut lines: Vec<Line> = Vec::new();
 
     for art_line in COWBOY_ART {
@@ -60,12 +62,13 @@ pub fn render_ranchhand_header(frame: &mut Frame, area: Rect, ranchhand: &RanchH
         ),
     ]));
 
-    if let Some(ref last_sync) = ranchhand.last_sync {
-        lines.push(Line::from(vec![
-            Span::styled(" Synced:  ", Style::default().fg(Color::DarkGray)),
-            Span::styled(last_sync.clone(), Style::default().fg(Color::White)),
-        ]));
-    }
+    lines.push(Line::from(vec![
+        Span::styled(" Synced:  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            observed_at.map(format_time_ago).unwrap_or_else(|| "never".to_string()),
+            Style::default().fg(Color::White),
+        ),
+    ]));
 
     let total = lines.len().min(area.height as usize);
     let visible: Vec<Line> = lines.into_iter().take(total).collect();

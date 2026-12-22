@@ -858,9 +858,7 @@ pub const YEEHAW_MCP_TOOLS: &[&str] = &[
     "mcp__yeehaw__update_ranchhand",
     "mcp__yeehaw__delete_ranchhand",
     "mcp__yeehaw__discover_ranchhand_resources",
-    "mcp__yeehaw__select_ranchhand_herds",
     "mcp__yeehaw__sync_ranchhand",
-    "mcp__yeehaw__assign_ranchhand_resource_to_herd",
     "mcp__yeehaw__get_kubectl_contexts",
     "mcp__yeehaw__list_terraform_state_files",
     // Sessions (the cowpoke's delegation tools; guarded in `sessions.rs`)

@@ -445,6 +445,50 @@ pub struct ResourceMapping {
     pub herd_name: String,
 }
 
+/// What a ranch hand saw the last time it looked: the whole of it, replaced on
+/// every sync. Nothing here is copied into a project or a barn, so nothing a
+/// person wrote can disagree with it, and nothing in it can go stale unseen:
+/// `observed_at` says how old it is.
+///
+/// Kept under `observed/`, outside the five synced kinds, on purpose. It is one
+/// machine's view of what that machine can reach.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Observed {
+    pub ranchhand: String,
+    pub observed_at: String,
+    #[serde(default)]
+    pub workloads: Vec<ObservedWorkload>,
+    #[serde(default)]
+    pub services: Vec<ObservedService>,
+}
+
+/// A Deployment, StatefulSet or DaemonSet. Its pods are a count, not entries:
+/// they are replaced on every deploy, and the workload is what has a name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObservedWorkload {
+    pub name: String,
+    pub kind: String,
+    pub namespace: String,
+    pub image: String,
+    pub image_tag: Option<String>,
+    pub ready: u32,
+    pub desired: u32,
+    /// The image comes from one of the ranch hand's `private_registries`: the
+    /// user's own code, shown as livestock. Anything else is a critter.
+    pub private: bool,
+}
+
+/// A managed service read from Terraform state: a database, cache or instance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObservedService {
+    pub name: String,
+    pub service: String,
+    /// Its Terraform address, `<type>.<name>`.
+    pub resource: String,
+    pub endpoint: Option<String>,
+    pub port: Option<u16>,
+}
+
 // ============================================================================
 // Worm Types
 // ============================================================================

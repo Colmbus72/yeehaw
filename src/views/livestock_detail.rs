@@ -810,7 +810,7 @@ impl LivestockDetailView {
     }
 }
 
-fn format_time_ago(timestamp: &str) -> String {
+pub(crate) fn format_time_ago(timestamp: &str) -> String {
     // Parse ISO 8601 timestamp and compute relative time
     // Expected format: "2025-01-15T10:30:00Z" or similar
     use std::time::SystemTime;

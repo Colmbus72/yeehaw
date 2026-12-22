@@ -23,6 +23,7 @@ mod jobs;
 mod mcp_server;
 mod migrate;
 mod ranch_watch;
+mod ranchhand;
 mod ranchhand_k8s;
 mod ranchhand_terraform;
 mod remote_grid;

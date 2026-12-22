@@ -15,6 +15,7 @@ use crate::config;
 use crate::critters;
 use crate::crontab;
 use crate::hooks;
+use crate::ranchhand;
 use crate::ranchhand_k8s;
 use crate::ranchhand_terraform;
 use crate::types;
@@ -348,9 +349,12 @@ struct CreateRanchHandParams {
     project: String,
     /// Type: kubernetes or terraform
     rh_type: String,
-    /// Config (YAML object) - context, kubeconfig_path, etc.
+    /// Config object. Kubernetes: context, namespaces (list; defaults to the
+    /// herd's name), kubeconfig_path, private_registries (image prefixes that
+    /// mark a workload as the user's own). Terraform: backend (s3 or local),
+    /// bucket, key, region, local_path.
     config: serde_json::Value,
-    /// Herd name to sync into
+    /// The herd (environment) this ranch hand's observations are shown in
     herd: String,
 }
 
@@ -358,8 +362,8 @@ struct CreateRanchHandParams {
 struct UpdateRanchHandParams {
     /// RanchHand name
     name: String,
-    /// New config, replacing the old one. Kubernetes: context, kubeconfig_path,
-    /// private_registries. Terraform: backend (s3 or local), bucket, key,
+    /// New config, replacing the old one. Kubernetes: context, namespaces,
+    /// kubeconfig_path, private_registries. Terraform: backend (s3 or local), bucket, key,
     /// region, local_path.
     config: Option<serde_json::Value>,
     /// New herd name
@@ -376,24 +380,6 @@ struct DiscoverRanchHandResourcesParams {
 struct SyncRanchHandParams {
     /// RanchHand name
     name: String,
-}
-
-#[derive(Deserialize, JsonSchema)]
-struct SelectRanchHandHerdsParams {
-    /// RanchHand name
-    name: String,
-    /// Comma-separated list of herd/namespace names to sync
-    herds: String,
-}
-
-#[derive(Deserialize, JsonSchema)]
-struct AssignRanchHandResourceToHerdParams {
-    /// RanchHand name
-    ranchhand: String,
-    /// Resource ID (e.g., aws_db_instance.postgres)
-    resource_id: String,
-    /// Herd name to assign to
-    herd: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -565,6 +551,18 @@ fn project_json(project: &types::Project) -> serde_json::Value {
         obj.insert("wiki".into(), serde_json::json!(titles));
     }
     value
+}
+
+/// A herd as the herd tools show it: what was put in it by hand, then what
+/// each of its ranch hands last observed. The two are kept apart because only
+/// the first is the user's to change.
+fn herd_json(project: &types::Project, herd: &types::Herd) -> serde_json::Value {
+    serde_json::json!({
+        "name": herd.name,
+        "livestock": herd.livestock,
+        "critters": herd.critters.iter().map(|c| format!("{}/{}", c.barn, c.critter)).collect::<Vec<_>>(),
+        "observed": ranchhand::observed_for_herd(&project.name, &herd.name),
+    })
 }
 
 /// A project as list_projects shows it. The summary is cut to its first
@@ -1107,22 +1105,17 @@ impl YeehawServer {
 
     // === Herd Tools ===
 
-    #[tool(description = "List all herds in a project")]
+    #[tool(description = "List a project's herds (environments): what was put in each by hand, and what its ranch hands last observed running there")]
     async fn list_herds(&self, params: Parameters<ProjectNameParam>) -> Result<CallToolResult, McpError> {
         let project = match find_project(&params.0.project) {
             Some(proj) => proj,
             None => return err_text(&format!("Project '{}' not found", params.0.project)),
         };
-        let herds: Vec<serde_json::Value> = project.herds.iter().map(|h| {
-            serde_json::json!({
-                "name": h.name, "livestock": h.livestock,
-                "critters": h.critters.iter().map(|c| format!("{}/{}", c.barn, c.critter)).collect::<Vec<_>>(),
-            })
-        }).collect();
+        let herds: Vec<serde_json::Value> = project.herds.iter().map(|h| herd_json(&project, h)).collect();
         ok_json(&herds)
     }
 
-    #[tool(description = "Get details of a specific herd")]
+    #[tool(description = "Get a herd: its hand-picked livestock and critters, plus what its ranch hands last observed, with when")]
     async fn get_herd(&self, params: Parameters<HerdNameParams>) -> Result<CallToolResult, McpError> {
         let p = params.0;
         let project = match find_project(&p.project) {
@@ -1130,7 +1123,7 @@ impl YeehawServer {
             None => return err_text(&format!("Project '{}' not found", p.project)),
         };
         match project.herds.iter().find(|h| h.name == p.name) {
-            Some(herd) => ok_json(herd),
+            Some(herd) => ok_json(&herd_json(&project, herd)),
             None => err_text(&format!("Herd '{}' not found", p.name)),
         }
     }
@@ -1421,7 +1414,7 @@ impl YeehawServer {
         }
     }
 
-    #[tool(description = "Create a new ranch hand (K8s or Terraform sync)")]
+    #[tool(description = "Create a ranch hand: a read-only observer of a Kubernetes cluster or a Terraform state, whose observations show in one herd")]
     async fn create_ranchhand(&self, params: Parameters<CreateRanchHandParams>) -> Result<CallToolResult, McpError> {
         let p = params.0;
         if p.rh_type != "kubernetes" && p.rh_type != "terraform" {
@@ -1489,7 +1482,7 @@ impl YeehawServer {
         }
     }
 
-    #[tool(description = "Discover resources from a ranch hand's infrastructure")]
+    #[tool(description = "Look at what a ranch hand can see, without recording it. For Kubernetes this lists every namespace, which is how to choose the ones to watch")]
     async fn discover_ranchhand_resources(&self, params: Parameters<DiscoverRanchHandResourcesParams>) -> Result<CallToolResult, McpError> {
         let rh = match find_ranchhand(&params.0.name) {
             Some(rh) => rh,
@@ -1509,12 +1502,7 @@ impl YeehawServer {
                 Err(e) => err_text(&format!("K8s discovery failed: {}", e)),
             }
         } else if rh.rh_type == "terraform" {
-            let project = match find_project(&rh.project) {
-                Some(p) => p,
-                None => return err_text(&format!("Project '{}' not found", rh.project)),
-            };
-            let herds: Vec<String> = project.herds.iter().map(|h| h.name.clone()).collect();
-            match ranchhand_terraform::discover_terraform_resources(&rh.config, &herds) {
+            match ranchhand_terraform::observe_services(&rh.config) {
                 Ok(result) => ok_json(&result),
                 Err(e) => err_text(&format!("Terraform discovery failed: {}", e)),
             }
@@ -1523,158 +1511,16 @@ impl YeehawServer {
         }
     }
 
-    #[tool(description = "Set the herd a ranch hand syncs into. A ranch hand has one herd: the first name given is used")]
-    async fn select_ranchhand_herds(&self, params: Parameters<SelectRanchHandHerdsParams>) -> Result<CallToolResult, McpError> {
-        let p = params.0;
-        let selected_herds: Vec<&str> = p.herds.split(',').map(|h| h.trim()).filter(|h| !h.is_empty()).collect();
-        let mut rh = match find_ranchhand(&p.name) {
-            Some(rh) => rh,
-            None => return err_text(&format!("Ranch hand not found: {}", p.name)),
-        };
-        rh.herd = selected_herds.first().map(|s| s.to_string()).unwrap_or_default();
-        match config::save_ranchhand(&mut rh) {
-            Ok(()) => ok_text(&format!("Updated ranch hand '{}' to sync herd: {}", p.name, if rh.herd.is_empty() { "(none)" } else { &rh.herd })),
-            Err(e) => err_text(&format!("Failed: {}", e)),
-        }
-    }
-
-    #[tool(description = "Assign a Terraform resource to a specific herd (for resources that could not be auto-matched)")]
-    async fn assign_ranchhand_resource_to_herd(&self, params: Parameters<AssignRanchHandResourceToHerdParams>) -> Result<CallToolResult, McpError> {
-        let p = params.0;
-        match config::add_ranchhand_resource_mapping(&p.ranchhand, &p.resource_id, &p.herd) {
-            Ok(()) => ok_text(&format!("Assigned resource '{}' to herd '{}'", p.resource_id, p.herd)),
-            Err(e) => err_text(&format!("Failed: {}", e)),
-        }
-    }
-
-    #[tool(description = "Sync resources from a ranch hand into the project")]
+    #[tool(description = "Have a ranch hand look at its cluster or Terraform state now. Replaces what it last observed and reports what changed. Writes nothing to projects or barns")]
     async fn sync_ranchhand(&self, params: Parameters<SyncRanchHandParams>) -> Result<CallToolResult, McpError> {
-        let rh_name = params.0.name.clone();
-        let rh = match find_ranchhand(&rh_name) {
+        let rh = match find_ranchhand(&params.0.name) {
             Some(rh) => rh,
-            None => return err_text(&format!("RanchHand '{}' not found", rh_name)),
+            None => return err_text(&format!("RanchHand '{}' not found", params.0.name)),
         };
-
-        if rh.herd.is_empty() {
-            return err_text(&format!("Ranch hand '{}' has no herd assigned. Use select_ranchhand_herds first.", rh_name));
+        match ranchhand::sync(&rh) {
+            Ok(summary) => ok_text(&summary),
+            Err(e) => err_text(&format!("Sync failed: {}", e)),
         }
-
-        let mut project = match find_project(&rh.project) {
-            Some(p) => p,
-            None => return err_text(&format!("Project '{}' not found", rh.project)),
-        };
-
-        let sync_summary;
-
-        if rh.rh_type == "kubernetes" {
-            let mut result = match ranchhand_k8s::sync_k8s_resources(&rh) {
-                Ok(r) => r,
-                Err(e) => return err_text(&format!("K8s sync failed: {}", e)),
-            };
-
-            // Save barns (create if not exists). Iterated mutably so
-            // `save_barn` stamps the barn that stays in `result` too, rather
-            // than a throwaway clone.
-            for barn in &mut result.barns {
-                if find_barn(&barn.name).is_none() {
-                    if let Err(e) = config::save_barn(barn) {
-                        return err_text(&format!("Failed to save barn '{}': {}", barn.name, e));
-                    }
-                }
-            }
-
-            // Add livestock to project (if not already there)
-            let existing_ls_names: Vec<String> = project.livestock.iter().map(|l| l.name.clone()).collect();
-            for ls in &result.livestock {
-                if !existing_ls_names.contains(&ls.name) {
-                    project.livestock.push(ls.clone());
-                }
-            }
-
-            // Add/update herds
-            for herd in &result.herds {
-                if let Some(existing) = project.herds.iter_mut().find(|h| h.name == herd.name) {
-                    // Merge livestock
-                    for ls_name in &herd.livestock {
-                        if !existing.livestock.contains(ls_name) {
-                            existing.livestock.push(ls_name.clone());
-                        }
-                    }
-                    // Merge critters
-                    for cr_ref in &herd.critters {
-                        if !existing.critters.iter().any(|c| c.critter == cr_ref.critter && c.barn == cr_ref.barn) {
-                            existing.critters.push(cr_ref.clone());
-                        }
-                    }
-                } else {
-                    project.herds.push(herd.clone());
-                }
-            }
-
-            if let Err(e) = config::save_project(&mut project) {
-                return err_text(&format!("Failed to save project '{}': {}", project.name, e));
-            }
-            if let Err(e) = config::update_ranchhand_last_sync(&rh_name) {
-                return err_text(&format!("Synced, but failed to record the sync time: {}", e));
-            }
-
-            sync_summary = format!("Synced from K8s: {} barns, {} livestock, {} critters, {} herds",
-                result.barns.len(), result.livestock.len(), result.critters.len(), result.herds.len());
-        } else if rh.rh_type == "terraform" {
-            let mut result = match ranchhand_terraform::sync_terraform_resources(&rh) {
-                Ok(r) => r,
-                Err(e) => return err_text(&format!("Terraform sync failed: {}", e)),
-            };
-
-            // See the K8s branch: mutable so the stamp lands on the barn that
-            // `result` keeps holding.
-            for barn in &mut result.barns {
-                if find_barn(&barn.name).is_none() {
-                    if let Err(e) = config::save_barn(barn) {
-                        return err_text(&format!("Failed to save barn '{}': {}", barn.name, e));
-                    }
-                }
-            }
-
-            // For Terraform critters, add to a synthetic "terraform-managed" barn
-            if !result.critters.is_empty() {
-                let mut tf_barn = find_barn("terraform-managed").unwrap_or_else(|| types::Barn {
-                    name: "terraform-managed".to_string(),
-                    host: None,
-                    user: None,
-                    port: None,
-                    identity_file: None,
-                    critters: vec![],
-                    source: Some(format!("ranchhand:{}", rh_name)),
-                    connection_type: Some("terraform".to_string()),
-                    connection_config: None,
-                    connectable: Some(false),
-                    ..Default::default()
-                });
-                for critter in &result.critters {
-                    if !tf_barn.critters.iter().any(|c| c.name == critter.name) {
-                        tf_barn.critters.push(critter.clone());
-                    }
-                }
-                if let Err(e) = config::save_barn(&mut tf_barn) {
-                    return err_text(&format!("Failed to save barn '{}': {}", tf_barn.name, e));
-                }
-            }
-
-            if let Err(e) = config::save_project(&mut project) {
-                return err_text(&format!("Failed to save project '{}': {}", project.name, e));
-            }
-            if let Err(e) = config::update_ranchhand_last_sync(&rh_name) {
-                return err_text(&format!("Synced, but failed to record the sync time: {}", e));
-            }
-
-            sync_summary = format!("Synced from Terraform: {} barns, {} critters",
-                result.barns.len(), result.critters.len());
-        } else {
-            return err_text(&format!("Unknown ranchhand type: {}", rh.rh_type));
-        }
-
-        ok_text(&sync_summary)
     }
 
     #[tool(description = "Get available kubectl contexts from kubeconfig")]

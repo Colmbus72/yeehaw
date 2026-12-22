@@ -152,7 +152,7 @@ impl ProjectContextView {
     }
 
     fn herd_rows(&self, project: &Project) -> (Vec<ListItem>, Vec<usize>) {
-        list::filter_items(build_herd_items(&project.herds), &self.filter_for(FocusedPanel::Herds))
+        list::filter_items(build_herd_items(project), &self.filter_for(FocusedPanel::Herds))
     }
 
     fn ranchhand_rows(&self, ranchhands: &[RanchHand]) -> (Vec<ListItem>, Vec<usize>) {
@@ -1022,7 +1022,8 @@ fn build_ranchhand_items(ranchhands: &[RanchHand]) -> Vec<ListItem> {
         ListItem {
             id: rh.name.clone(),
             label: rh.name.clone(),
-            status: Some(if rh.last_sync.is_some() { ItemStatus::Active } else { ItemStatus::Inactive }),
+            // Green once it has observed something on this machine.
+            status: Some(if config::load_observed(&rh.name).is_some() { ItemStatus::Active } else { ItemStatus::Inactive }),
             meta: Some(meta),
             actions: vec![],
             ..Default::default()
@@ -1082,9 +1083,17 @@ fn livestock_item(ls: &Livestock, harnesses: &[HarnessKey]) -> ListItem {
     }
 }
 
-fn build_herd_items(herds: &[Herd]) -> Vec<ListItem> {
-    herds.iter().map(|h| {
-        let meta = format!("{} livestock, {} critters", h.livestock.len(), h.critters.len());
+/// Counts what a herd shows: its own members plus what its ranch hands
+/// observed, split the way the herd view splits them.
+fn build_herd_items(project: &Project) -> Vec<ListItem> {
+    project.herds.iter().map(|h| {
+        let observed = crate::ranchhand::observed_for_herd(&project.name, &h.name);
+        let workloads = || observed.iter().flat_map(|o| o.workloads.iter());
+        let livestock = h.livestock.len() + workloads().filter(|w| w.private).count();
+        let critters = h.critters.len()
+            + workloads().filter(|w| !w.private).count()
+            + observed.iter().map(|o| o.services.len()).sum::<usize>();
+        let meta = format!("{} livestock, {} critters", livestock, critters);
         ListItem {
             id: h.name.clone(),
             label: h.name.clone(),

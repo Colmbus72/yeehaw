@@ -28,38 +28,10 @@ struct TerraformInstance {
 }
 
 // ============================================================================
-// Discovery result types
-// ============================================================================
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct TerraformDiscoveryResult {
-    pub resources: Vec<TerraformResourceInfo>,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct TerraformResourceInfo {
-    pub id: String,
-    pub resource_type: String,
-    pub name: String,
-    pub display_name: String,
-    pub endpoint: Option<String>,
-    pub port: Option<u16>,
-    pub suggested_herd: Option<String>,
-    pub yeehaw_type: String, // "critter", "barn", "skip"
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct TerraformSyncResult {
-    pub critters: Vec<Critter>,
-    pub barns: Vec<Barn>,
-}
-
-// ============================================================================
 // Resource type mappings
 // ============================================================================
 
 struct ResourceMapping {
-    yeehaw_type: &'static str,
     service: &'static str,
     get_endpoint: fn(&serde_json::Value) -> Option<String>,
     get_port: fn(&serde_json::Value) -> Option<u16>,
@@ -68,7 +40,6 @@ struct ResourceMapping {
 fn get_resource_mapping(resource_type: &str) -> Option<&'static ResourceMapping> {
     static MAPPINGS: &[(&str, ResourceMapping)] = &[
         ("aws_db_instance", ResourceMapping {
-            yeehaw_type: "critter",
             service: "postgresql",
             // `endpoint` is `host:port` here; `address` is the host alone, and
             // the port has its own field.
@@ -76,13 +47,11 @@ fn get_resource_mapping(resource_type: &str) -> Option<&'static ResourceMapping>
             get_port: |attrs| attrs["port"].as_u64().map(|p| p as u16),
         }),
         ("aws_rds_cluster", ResourceMapping {
-            yeehaw_type: "critter",
             service: "aurora",
             get_endpoint: |attrs| attrs["endpoint"].as_str().map(|s| s.to_string()),
             get_port: |attrs| attrs["port"].as_u64().map(|p| p as u16),
         }),
         ("aws_elasticache_cluster", ResourceMapping {
-            yeehaw_type: "critter",
             service: "redis",
             get_endpoint: |attrs| {
                 attrs["cache_nodes"].as_array()
@@ -92,13 +61,11 @@ fn get_resource_mapping(resource_type: &str) -> Option<&'static ResourceMapping>
             get_port: |attrs| attrs["port"].as_u64().map(|p| p as u16),
         }),
         ("aws_elasticache_replication_group", ResourceMapping {
-            yeehaw_type: "critter",
             service: "redis",
             get_endpoint: |attrs| attrs["primary_endpoint_address"].as_str().map(|s| s.to_string()),
             get_port: |attrs| attrs["port"].as_u64().map(|p| p as u16),
         }),
         ("aws_mq_broker", ResourceMapping {
-            yeehaw_type: "critter",
             service: "rabbitmq",
             get_endpoint: |attrs| {
                 attrs["instances"].as_array()
@@ -110,19 +77,16 @@ fn get_resource_mapping(resource_type: &str) -> Option<&'static ResourceMapping>
             get_port: |_| Some(5672),
         }),
         ("aws_opensearch_domain", ResourceMapping {
-            yeehaw_type: "critter",
             service: "opensearch",
             get_endpoint: |attrs| attrs["endpoint"].as_str().map(|s| s.to_string()),
             get_port: |_| Some(443),
         }),
         ("aws_elasticsearch_domain", ResourceMapping {
-            yeehaw_type: "critter",
             service: "elasticsearch",
             get_endpoint: |attrs| attrs["endpoint"].as_str().map(|s| s.to_string()),
             get_port: |_| Some(443),
         }),
         ("aws_instance", ResourceMapping {
-            yeehaw_type: "barn",
             service: "ec2",
             get_endpoint: |attrs| {
                 attrs["public_ip"].as_str()
@@ -173,48 +137,6 @@ fn read_state_from_file(path: &str) -> Result<TerraformState, String> {
     serde_json::from_str(&content).map_err(|e| format!("Failed to parse Terraform state: {}", e))
 }
 
-fn suggest_herd(
-    resource_name: &str,
-    attrs: &serde_json::Value,
-    existing_herds: &[String],
-) -> Option<String> {
-    let name_lower = resource_name.to_lowercase();
-    let identifier = attrs["identifier"].as_str().unwrap_or("").to_lowercase();
-
-    // Priority 1: Check tags for environment
-    if let Some(env_tag) = attrs["tags"]["environment"].as_str() {
-        let env_lower = env_tag.to_lowercase();
-        if let Some(m) = existing_herds.iter().find(|h| h.to_lowercase() == env_lower) {
-            return Some(m.clone());
-        }
-    }
-
-    // Priority 2: Check for common environment keywords
-    let search_text = format!("{} {}", name_lower, identifier);
-    let patterns = [
-        (&["prod", "production"][..], "production"),
-        (&["staging", "stage"][..], "staging"),
-        (&["dev", "develop", "development"][..], "development"),
-        (&["test", "testing"][..], "testing"),
-    ];
-
-    for (keywords, herd_name) in &patterns {
-        for keyword in *keywords {
-            if search_text.contains(keyword) {
-                if let Some(m) = existing_herds.iter().find(|h| {
-                    let hl = h.to_lowercase();
-                    hl.contains(keyword) || hl == *herd_name
-                }) {
-                    return Some(m.clone());
-                }
-                return Some(herd_name.to_string());
-            }
-        }
-    }
-
-    None
-}
-
 fn derive_service_type(resource_type: &str, attrs: &serde_json::Value) -> String {
     let mapping = match get_resource_mapping(resource_type) {
         Some(m) => m,
@@ -251,14 +173,13 @@ fn load_state(config: &serde_yaml::Value) -> Result<TerraformState, String> {
 // Public API
 // ============================================================================
 
-/// Discover resources from Terraform state
-pub fn discover_terraform_resources(
-    config: &serde_yaml::Value,
-    existing_herds: &[String],
-) -> Result<TerraformDiscoveryResult, String> {
-    let state = load_state(config)?;
+/// The managed services a ranch hand's Terraform state describes right now.
+pub fn observe_services(config: &serde_yaml::Value) -> Result<Vec<ObservedService>, String> {
+    Ok(services_from(&load_state(config)?))
+}
 
-    let mut resources = Vec::new();
+fn services_from(state: &TerraformState) -> Vec<ObservedService> {
+    let mut services = Vec::new();
 
     for resource in &state.resources {
         if resource.mode != "managed" {
@@ -271,105 +192,20 @@ pub fn discover_terraform_resources(
 
         for instance in &resource.instances {
             let attrs = &instance.attributes;
-            let id = format!("{}.{}", resource.resource_type, resource.name);
-
             let identifier = attrs["identifier"].as_str();
             let tag_name = attrs["tags"]["Name"].as_str();
-            let display_name = identifier
-                .or(tag_name)
-                .unwrap_or(&resource.name)
-                .to_string();
 
-            resources.push(TerraformResourceInfo {
-                id,
-                resource_type: resource.resource_type.clone(),
-                name: resource.name.clone(),
-                display_name,
+            services.push(ObservedService {
+                name: identifier.or(tag_name).unwrap_or(&resource.name).to_string(),
+                service: derive_service_type(&resource.resource_type, attrs),
+                resource: format!("{}.{}", resource.resource_type, resource.name),
                 endpoint: (mapping.get_endpoint)(attrs),
                 port: (mapping.get_port)(attrs),
-                suggested_herd: suggest_herd(&resource.name, attrs, existing_herds),
-                yeehaw_type: mapping.yeehaw_type.to_string(),
             });
         }
     }
 
-    Ok(TerraformDiscoveryResult { resources })
-}
-
-/// Sync resources from Terraform state based on ranch hand configuration
-pub fn sync_terraform_resources(ranchhand: &RanchHand) -> Result<TerraformSyncResult, String> {
-    let state = load_state(&ranchhand.config)?;
-    let source_tag = format!("ranchhand:{}", ranchhand.name);
-
-    let mut critters = Vec::new();
-    let mut barns = Vec::new();
-
-    for resource in &state.resources {
-        if resource.mode != "managed" {
-            continue;
-        }
-        let mapping = match get_resource_mapping(&resource.resource_type) {
-            Some(m) => m,
-            None => continue,
-        };
-
-        for instance in &resource.instances {
-            let attrs = &instance.attributes;
-            let id = format!("{}.{}", resource.resource_type, resource.name);
-
-            // Check if this resource has a mapping to the ranchhand's herd
-            let resource_mapping = ranchhand.resource_mappings.iter().find(|m| m.resource_id == id);
-            match resource_mapping {
-                Some(rm) if rm.herd_name == ranchhand.herd => {}
-                _ => continue,
-            }
-
-            let identifier = attrs["identifier"].as_str();
-            let tag_name = attrs["tags"]["Name"].as_str();
-            let display_name = identifier
-                .or(tag_name)
-                .unwrap_or(&resource.name)
-                .to_string();
-
-            if mapping.yeehaw_type == "critter" {
-                critters.push(Critter {
-                    name: display_name,
-                    service: derive_service_type(&resource.resource_type, attrs),
-                    service_path: None,
-                    config_path: None,
-                    log_path: None,
-                    use_journald: None,
-                    source: Some(source_tag.clone()),
-                    endpoint: (mapping.get_endpoint)(attrs),
-                    port: (mapping.get_port)(attrs),
-                    k8s_metadata: None,
-                    tf_metadata: Some(TerraformCritterMetadata {
-                        resource_type: resource.resource_type.clone(),
-                        resource_name: resource.name.clone(),
-                    }),
-                });
-            } else if mapping.yeehaw_type == "barn" {
-                let endpoint = (mapping.get_endpoint)(attrs);
-                barns.push(Barn {
-                    name: display_name,
-                    host: endpoint.clone(),
-                    user: None,
-                    port: None,
-                    identity_file: None,
-                    critters: vec![],
-                    source: Some(source_tag.clone()),
-                    connection_type: Some("terraform".to_string()),
-                    connection_config: None,
-                    connectable: Some(endpoint.is_some()),
-                    // Discovery output, not a stored entity — see the note in
-                    // `ranchhand_k8s.rs`.
-                    ..Default::default()
-                });
-            }
-        }
-    }
-
-    Ok(TerraformSyncResult { critters, barns })
+    services
 }
 
 /// List available Terraform state files in an S3 bucket prefix
@@ -390,4 +226,59 @@ pub fn list_s3_state_files(bucket: &str, prefix: &str, region: &str) -> Vec<Stri
             parts.last().map(|s| s.to_string())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only managed resources of a known type are recorded, a database's
+    /// engine names its service, and its endpoint is the host alone.
+    #[test]
+    fn services_are_read_from_terraform_state() {
+        let state: TerraformState = serde_json::from_value(serde_json::json!({"resources": [
+            {
+                "mode": "managed", "type": "aws_db_instance", "name": "main",
+                "instances": [{"attributes": {
+                    "identifier": "example-db",
+                    "engine": "mysql",
+                    "address": "example-db.internal.example.com",
+                    "endpoint": "example-db.internal.example.com:3306",
+                    "port": 3306
+                }}]
+            },
+            {
+                "mode": "managed", "type": "aws_instance", "name": "bastion",
+                "instances": [{"attributes": {"private_ip": "10.0.0.5", "tags": {"Name": "bastion"}}}]
+            },
+            {
+                "mode": "managed", "type": "aws_s3_bucket", "name": "assets",
+                "instances": [{"attributes": {}}]
+            },
+            {
+                "mode": "data", "type": "aws_db_instance", "name": "looked_up",
+                "instances": [{"attributes": {}}]
+            }
+        ]}))
+        .unwrap();
+
+        let found = services_from(&state);
+
+        assert_eq!(found, vec![
+            ObservedService {
+                name: "example-db".into(),
+                service: "mysql".into(),
+                resource: "aws_db_instance.main".into(),
+                endpoint: Some("example-db.internal.example.com".into()),
+                port: Some(3306),
+            },
+            ObservedService {
+                name: "bastion".into(),
+                service: "ec2".into(),
+                resource: "aws_instance.bastion".into(),
+                endpoint: Some("10.0.0.5".into()),
+                port: Some(22),
+            },
+        ]);
+    }
 }

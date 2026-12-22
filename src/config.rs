@@ -81,6 +81,8 @@ pub fn config_file() -> PathBuf { yeehaw_dir().join("config.yaml") }
 pub fn projects_dir() -> PathBuf { yeehaw_dir().join("projects") }
 pub fn barns_dir() -> PathBuf { yeehaw_dir().join("barns") }
 pub fn ranchhands_dir() -> PathBuf { yeehaw_dir().join("ranchhands") }
+/// One file per ranch hand: what it last observed. Not a synced kind.
+pub fn observed_dir() -> PathBuf { yeehaw_dir().join("observed") }
 pub fn worms_dir() -> PathBuf { yeehaw_dir().join("worms") }
 pub fn worm_runs_dir() -> PathBuf { yeehaw_dir().join("worm-runs") }
 /// Drop-box for worm trigger files, watched live by `watcher.rs`.
@@ -174,6 +176,7 @@ pub fn ensure_config_dirs() {
         projects_dir(),
         barns_dir(),
         ranchhands_dir(),
+        observed_dir(),
         sessions_dir(),
         worms_dir(),
         worm_runs_dir(),
@@ -1223,42 +1226,24 @@ pub fn delete_ranchhand(name: &str) -> Result<bool> {
     }
 
     fs::remove_file(&path).context("Failed to delete ranchhand")?;
+    // What it observed goes with it: a snapshot with no ranch hand is shown
+    // nowhere and could never be refreshed.
+    let _ = fs::remove_file(observed_dir().join(format!("{}.yaml", name)));
     Ok(true)
 }
 
-pub fn update_ranchhand_last_sync(name: &str) -> Result<()> {
-    // Same read-modify-write shape as `add_ranchhand_resource_mapping`, and it
-    // rewrites the whole file for the sake of one timestamp — so without this
-    // guard a sync stamp can discard a resource mapping that landed while it
-    // was holding a stale copy.
-    let _guard = crate::store::lock_entity(&ranchhands_dir(), name)?;
-
-    let mut ranchhands = load_ranchhands();
-    let rh = ranchhands.iter_mut().find(|r| r.name == name)
-        .ok_or_else(|| anyhow::anyhow!("Ranch hand not found: {}", name))?;
-    rh.last_sync = Some(chrono::Utc::now().to_rfc3339());
-    save_ranchhand(rh)?;
-    Ok(())
+/// What the ranch hand last observed, or `None` if it has never synced here.
+pub fn load_observed(ranchhand: &str) -> Option<Observed> {
+    let content = fs::read_to_string(observed_dir().join(format!("{}.yaml", ranchhand))).ok()?;
+    serde_yaml::from_str(&content).ok()
 }
 
-pub fn add_ranchhand_resource_mapping(name: &str, resource_id: &str, herd_name: &str) -> Result<()> {
-    // Held across the read *and* the write: this rewrites the whole ranch hand
-    // file from an in-memory copy, so an unlocked concurrent writer's change is
-    // silently discarded rather than merged. `save_ranchhand` takes no lock of
-    // its own, so calling it under this guard cannot deadlock.
-    let _guard = crate::store::lock_entity(&ranchhands_dir(), name)?;
-
-    let mut ranchhands = load_ranchhands();
-    let rh = ranchhands.iter_mut().find(|r| r.name == name)
-        .ok_or_else(|| anyhow::anyhow!("Ranch hand not found: {}", name))?;
-    // Remove existing mapping for this resource if any
-    rh.resource_mappings.retain(|m| m.resource_id != resource_id);
-    // Add new mapping
-    rh.resource_mappings.push(crate::types::ResourceMapping {
-        resource_id: resource_id.to_string(),
-        herd_name: herd_name.to_string(),
-    });
-    save_ranchhand(rh)?;
+pub fn save_observed(observed: &Observed) -> Result<()> {
+    ensure_config_dirs();
+    validate_name(&observed.ranchhand, "ranchhand")?;
+    let path = observed_dir().join(format!("{}.yaml", observed.ranchhand));
+    let content = serde_yaml::to_string(observed).context("Failed to serialize observation")?;
+    crate::store::write_atomic(&path, &content).context("Failed to write observation")?;
     Ok(())
 }
 
@@ -2212,133 +2197,6 @@ jobs:
             assert!(load_trail("deploy").is_some());
             assert!(load_ranchhands().iter().any(|r| r.name == "cluster"));
         });
-    }
-
-    // === ranch hand read-modify-write =====================================
-
-    /// `add_ranchhand_resource_mapping` loads every ranch hand, mutates one in
-    /// memory, and writes the whole file back. Two writers that read the same
-    /// version each write back a file holding only their own mapping, and the
-    /// loser's assignment vanishes with no error anywhere. The MCP server and
-    /// the TUI are separate processes calling this, so the race is real.
-    #[test]
-    fn concurrent_resource_mappings_do_not_lose_each_other() {
-        const THREADS: usize = 8;
-        const PER_THREAD: usize = 10;
-
-        let ranch = testing::temp_ranch();
-        // The override is thread-local; a spawned thread has to point itself
-        // at the same directory.
-        let ranch_path = ranch.dir.path().as_os_str().to_os_string();
-
-        let mut rh = bare_ranchhand("cluster");
-        save_ranchhand(&mut rh).unwrap();
-
-        let mut handles = Vec::new();
-        for thread in 0..THREADS {
-            let ranch_path = ranch_path.clone();
-            handles.push(std::thread::spawn(move || {
-                testing::with_ranch_env(ranch_path, || {
-                    for i in 0..PER_THREAD {
-                        add_ranchhand_resource_mapping(
-                            "cluster",
-                            &format!("res-{}-{}", thread, i),
-                            "infra",
-                        )
-                        .unwrap_or_else(|e| panic!("thread {thread} mapping {i} failed: {e:?}"));
-                    }
-                });
-            }));
-        }
-        for handle in handles {
-            handle.join().unwrap();
-        }
-
-        let loaded = load_ranchhands().into_iter().find(|r| r.name == "cluster").unwrap();
-        let ids: std::collections::HashSet<&str> = loaded
-            .resource_mappings
-            .iter()
-            .map(|m| m.resource_id.as_str())
-            .collect();
-        let missing: Vec<String> = (0..THREADS)
-            .flat_map(|t| (0..PER_THREAD).map(move |i| format!("res-{}-{}", t, i)))
-            .filter(|expected| !ids.contains(expected.as_str()))
-            .collect();
-
-        assert!(
-            missing.is_empty(),
-            "lost {} of {} mappings, e.g. {:?}",
-            missing.len(),
-            THREADS * PER_THREAD,
-            &missing[..missing.len().min(5)]
-        );
-    }
-
-    /// `update_ranchhand_last_sync` writes the *whole* ranch hand back too, so
-    /// it can discard a mapping that landed while it was holding a stale copy.
-    /// Locking one of the two read-modify-writes is not enough; the other one
-    /// still clobbers.
-    #[test]
-    fn a_last_sync_update_does_not_discard_a_concurrent_resource_mapping() {
-        const MAPPERS: usize = 4;
-        const SYNCERS: usize = 4;
-        const PER_THREAD: usize = 15;
-
-        let ranch = testing::temp_ranch();
-        let ranch_path = ranch.dir.path().as_os_str().to_os_string();
-
-        let mut rh = bare_ranchhand("cluster");
-        save_ranchhand(&mut rh).unwrap();
-
-        let mut handles = Vec::new();
-        for thread in 0..MAPPERS {
-            let ranch_path = ranch_path.clone();
-            handles.push(std::thread::spawn(move || {
-                testing::with_ranch_env(ranch_path, || {
-                    for i in 0..PER_THREAD {
-                        add_ranchhand_resource_mapping(
-                            "cluster",
-                            &format!("res-{}-{}", thread, i),
-                            "infra",
-                        )
-                        .unwrap_or_else(|e| panic!("mapper {thread} failed at {i}: {e:?}"));
-                    }
-                });
-            }));
-        }
-        for _ in 0..SYNCERS {
-            let ranch_path = ranch_path.clone();
-            handles.push(std::thread::spawn(move || {
-                testing::with_ranch_env(ranch_path, || {
-                    for _ in 0..PER_THREAD {
-                        update_ranchhand_last_sync("cluster").expect("last-sync update failed");
-                    }
-                });
-            }));
-        }
-        for handle in handles {
-            handle.join().unwrap();
-        }
-
-        let loaded = load_ranchhands().into_iter().find(|r| r.name == "cluster").unwrap();
-        let ids: std::collections::HashSet<&str> = loaded
-            .resource_mappings
-            .iter()
-            .map(|m| m.resource_id.as_str())
-            .collect();
-        let missing: Vec<String> = (0..MAPPERS)
-            .flat_map(|t| (0..PER_THREAD).map(move |i| format!("res-{}-{}", t, i)))
-            .filter(|expected| !ids.contains(expected.as_str()))
-            .collect();
-
-        assert!(
-            missing.is_empty(),
-            "a last-sync write discarded {} of {} mappings, e.g. {:?}",
-            missing.len(),
-            MAPPERS * PER_THREAD,
-            &missing[..missing.len().min(5)]
-        );
-        assert!(loaded.last_sync.is_some(), "last_sync must actually have been written");
     }
 
     /// `Barn` has a `Default`, which makes

@@ -16,7 +16,16 @@ const FENCE_ART: &[&str] = &[
     r"  | |           | |            | |",
 ];
 
-pub fn render_herd_header(frame: &mut Frame, area: Rect, herd: &Herd, project_name: &str) {
+/// `livestock` and `critters` are how many of each the herd shows: its own
+/// plus what its ranch hands observed.
+pub fn render_herd_header(
+    frame: &mut Frame,
+    area: Rect,
+    herd: &Herd,
+    project_name: &str,
+    livestock: usize,
+    critters: usize,
+) {
     let mut lines: Vec<Line> = Vec::new();
 
     for art_line in FENCE_ART {
@@ -44,7 +53,7 @@ pub fn render_herd_header(frame: &mut Frame, area: Rect, herd: &Herd, project_na
     lines.push(Line::from(vec![
         Span::styled(" Livestock: ", Style::default().fg(Color::DarkGray)),
         Span::styled(
-            herd.livestock.len().to_string(),
+            livestock.to_string(),
             Style::default().fg(Color::White),
         ),
     ]));
@@ -52,7 +61,7 @@ pub fn render_herd_header(frame: &mut Frame, area: Rect, herd: &Herd, project_na
     lines.push(Line::from(vec![
         Span::styled(" Critters:  ", Style::default().fg(Color::DarkGray)),
         Span::styled(
-            herd.critters.len().to_string(),
+            critters.to_string(),
             Style::default().fg(Color::White),
         ),
     ]));

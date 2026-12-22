@@ -68,8 +68,6 @@ struct K8sOwnerRef {
 
 #[derive(Debug, serde::Deserialize)]
 struct K8sPodSpec {
-    #[serde(default, rename = "nodeName")]
-    node_name: String,
     containers: Vec<K8sContainer>,
 }
 
@@ -107,14 +105,6 @@ pub struct K8sNodeInfo {
     pub name: String,
     pub internal_ip: String,
     pub external_ip: Option<String>,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct K8sSyncResult {
-    pub barns: Vec<Barn>,
-    pub livestock: Vec<Livestock>,
-    pub critters: Vec<Critter>,
-    pub herds: Vec<Herd>,
 }
 
 // ============================================================================
@@ -183,12 +173,6 @@ fn get_image_tag(image: &str) -> Option<String> {
     } else {
         None
     }
-}
-
-fn derive_service_name(image: &str) -> String {
-    let without_tag = image.split(':').next().unwrap_or(image);
-    let parts: Vec<&str> = without_tag.split('/').collect();
-    parts.last().unwrap_or(&"unknown").to_string()
 }
 
 // ============================================================================
@@ -274,145 +258,82 @@ pub fn discover_k8s_resources(
     Ok(K8sDiscoveryResult { namespaces, nodes })
 }
 
-/// Sync resources from K8s cluster based on ranch hand configuration
-pub fn sync_k8s_resources(ranchhand: &RanchHand) -> Result<K8sSyncResult, String> {
+/// The namespaces a ranch hand watches: `config.namespaces`, or failing that
+/// the namespace that shares its herd's name, which is how a ranch hand was
+/// pointed at one before it could list them.
+pub fn namespaces_of(ranchhand: &RanchHand) -> Vec<String> {
+    let listed: Vec<String> = ranchhand.config["namespaces"]
+        .as_sequence()
+        .map(|seq| seq.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    if listed.is_empty() && !ranchhand.herd.is_empty() {
+        return vec![ranchhand.herd.clone()];
+    }
+    listed
+}
+
+/// The workloads running in the ranch hand's namespaces right now.
+pub fn observe_workloads(ranchhand: &RanchHand) -> Result<Vec<ObservedWorkload>, String> {
     let config = &ranchhand.config;
     let context = context_of(config)?;
     let kubeconfig_path = config["kubeconfig_path"].as_str();
     let private_registries = private_registries_of(config);
 
-    let source_tag = format!("ranchhand:{}", ranchhand.name);
-
-    // Get nodes
-    let node_response: K8sListResponse<K8sNode> =
-        kubectl(context, "get nodes", kubeconfig_path)?;
-
-    // Get pods for the herd namespace
-    let mut all_pods: Vec<K8sPod> = Vec::new();
-    if !ranchhand.herd.is_empty() {
-        let pod_cmd = format!("get pods -n {}", shell_escape(&ranchhand.herd));
-        all_pods = kubectl::<K8sListResponse<K8sPod>>(context, &pod_cmd, kubeconfig_path)?.items;
+    let namespaces = namespaces_of(ranchhand);
+    if namespaces.is_empty() {
+        return Err("This ranch hand has no namespaces set".to_string());
     }
 
-    // Create barns from nodes
-    let barns: Vec<Barn> = node_response.items.iter().map(|node| {
-        let internal_ip = node.status.addresses.iter()
-            .find(|a| a.addr_type == "InternalIP")
-            .map(|a| a.address.clone())
-            .unwrap_or_default();
-
-        Barn {
-            name: node.metadata.name.clone(),
-            host: Some(internal_ip),
-            user: None,
-            port: None,
-            identity_file: None,
-            critters: vec![],
-            source: Some(source_tag.clone()),
-            connection_type: Some("kubernetes".to_string()),
-            connection_config: Some(K8sBarnConnectionConfig {
-                context: context.to_string(),
-                node: node.metadata.name.clone(),
-            }),
-            connectable: Some(false),
-            // Discovery output, not a stored entity, so everything `Default`
-            // leaves unset stays unset. The identity in particular: the caller
-            // only persists these when no barn of that name exists yet, so
-            // `save_barn` mints it there, and carrying a fresh uuid here would
-            // hand every sync a new one. Nor does discovery know anything about
-            // ranch membership — a k8s node is not enrolled by being found.
-            ..Default::default()
-        }
-    }).collect();
-
-    // Process pods
-    let mut livestock_list = Vec::new();
-    let mut critter_list = Vec::new();
-    let mut herd_livestock = Vec::new();
-    let mut herd_critter_refs = Vec::new();
-
-    for pod in &all_pods {
-        if pod.status.phase != "Running" {
-            continue;
-        }
-        let namespace = &pod.metadata.namespace;
-        let container = match pod.spec.containers.first() {
-            Some(c) => c,
-            None => continue,
-        };
-
-        let is_ls = is_private_image(&container.image, &private_registries);
-        let deployment_name = get_deployment_name(pod);
-
-        if is_ls {
-            let ls = Livestock {
-                name: pod.metadata.name.clone(),
-                path: format!("/var/run/containers/{}", pod.metadata.name),
-                barn: Some(pod.spec.node_name.clone()),
-                repo: None,
-                branch: None,
-                log_path: None,
-                env_path: None,
-                source: Some(source_tag.clone()),
-                k8s_metadata: Some(K8sLivestockMetadata {
-                    namespace: namespace.clone(),
-                    pod_name: pod.metadata.name.clone(),
-                    deployment: deployment_name,
-                    image: container.image.clone(),
-                    image_tag: get_image_tag(&container.image),
-                }),
-                trails: vec![],
-            };
-            if !herd_livestock.contains(&pod.metadata.name) {
-                herd_livestock.push(pod.metadata.name.clone());
-            }
-            livestock_list.push(ls);
-        } else {
-            let cr = Critter {
-                name: pod.metadata.name.clone(),
-                service: derive_service_name(&container.image),
-                service_path: None,
-                config_path: None,
-                log_path: None,
-                use_journald: None,
-                source: Some(source_tag.clone()),
-                endpoint: None,
-                port: None,
-                k8s_metadata: Some(K8sCritterMetadata {
-                    namespace: namespace.clone(),
-                    pod_name: pod.metadata.name.clone(),
-                    image: container.image.clone(),
-                }),
-                tf_metadata: None,
-            };
-            let ref_entry = HerdCritterRef {
-                barn: pod.spec.node_name.clone(),
-                critter: pod.metadata.name.clone(),
-            };
-            if !herd_critter_refs.iter().any(|r: &HerdCritterRef| r.critter == pod.metadata.name) {
-                herd_critter_refs.push(ref_entry);
-            }
-            critter_list.push(cr);
-        }
+    let mut workloads = Vec::new();
+    for namespace in &namespaces {
+        let ns = shell_escape(namespace);
+        // Asked for by name first: listing workloads in a namespace that does
+        // not exist succeeds with nothing, which would read as "all gone".
+        kubectl::<serde_json::Value>(context, &format!("get namespace {}", ns), kubeconfig_path)?;
+        let list: serde_json::Value = kubectl(
+            context,
+            &format!("get deployments,statefulsets,daemonsets -n {}", ns),
+            kubeconfig_path,
+        )?;
+        workloads.extend(workloads_from(&list, &private_registries));
     }
+    Ok(workloads)
+}
 
-    let herds = if !ranchhand.herd.is_empty() {
-        vec![Herd {
-            name: ranchhand.herd.clone(),
-            livestock: herd_livestock,
-            critters: herd_critter_refs,
-            connections: vec![],
-        }]
-    } else {
-        vec![]
-    };
-
-    Ok(K8sSyncResult {
-        barns,
-        livestock: livestock_list,
-        critters: critter_list,
-        herds,
-    })
+/// Reads `kubectl get deployments,statefulsets,daemonsets -o json`.
+fn workloads_from(list: &serde_json::Value, private_registries: &[String]) -> Vec<ObservedWorkload> {
+    let count = |v: &serde_json::Value| v.as_u64().unwrap_or(0) as u32;
+    list["items"]
+        .as_array()
+        .map(|items| items.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .map(|item| {
+            let kind = item["kind"].as_str().unwrap_or("").to_string();
+            let status = &item["status"];
+            // A DaemonSet has no replica count of its own: it wants one pod on
+            // every node it is scheduled to.
+            let (ready, desired) = if kind == "DaemonSet" {
+                (count(&status["numberReady"]), count(&status["desiredNumberScheduled"]))
+            } else {
+                (count(&status["readyReplicas"]), count(&item["spec"]["replicas"]))
+            };
+            let image = item["spec"]["template"]["spec"]["containers"][0]["image"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            ObservedWorkload {
+                name: item["metadata"]["name"].as_str().unwrap_or("").to_string(),
+                kind,
+                namespace: item["metadata"]["namespace"].as_str().unwrap_or("").to_string(),
+                image_tag: get_image_tag(&image),
+                private: is_private_image(&image, private_registries),
+                image,
+                ready,
+                desired,
+            }
+        })
+        .collect()
 }
 
 /// Get available kubectl contexts
@@ -468,6 +389,81 @@ mod tests {
         assert!(context_of(&config("{}")).is_err());
         assert!(context_of(&config("context: ''")).is_err());
         assert_eq!(context_of(&config("context: staging")).unwrap(), "staging");
+    }
+
+    fn ranchhand(yaml: &str) -> RanchHand {
+        serde_yaml::from_str(&format!(
+            "name: cluster\nproject: api\ntype: kubernetes\nsync_settings: {{auto_sync: false}}\n{yaml}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn namespaces_come_from_the_config_and_fall_back_to_the_herds_name() {
+        let listed = ranchhand("herd: staging\nconfig: {namespaces: [web, workers]}");
+        assert_eq!(namespaces_of(&listed), ["web", "workers"]);
+
+        let unlisted = ranchhand("herd: staging\nconfig: {}");
+        assert_eq!(namespaces_of(&unlisted), ["staging"]);
+
+        let neither = ranchhand("herd: ''\nconfig: {}");
+        assert!(namespaces_of(&neither).is_empty());
+    }
+
+    /// One entry per workload, however many pods it runs, with the image split
+    /// into its tag and judged against the private registries.
+    #[test]
+    fn workloads_are_read_from_kubectl_output() {
+        let list = serde_json::json!({"kind": "List", "items": [
+            {
+                "kind": "Deployment",
+                "metadata": {"name": "api", "namespace": "staging"},
+                "spec": {"replicas": 3, "template": {"spec": {"containers": [
+                    {"image": "registry.example.com/api:abc123"},
+                    {"image": "docker.io/library/envoy:1.30"}
+                ]}}},
+                "status": {"readyReplicas": 2}
+            },
+            {
+                "kind": "StatefulSet",
+                "metadata": {"name": "cache", "namespace": "staging"},
+                "spec": {"replicas": 1, "template": {"spec": {"containers": [
+                    {"image": "docker.io/library/redis"}
+                ]}}},
+                "status": {}
+            },
+            {
+                "kind": "DaemonSet",
+                "metadata": {"name": "logs", "namespace": "staging"},
+                "spec": {"template": {"spec": {"containers": [
+                    {"image": "docker.io/fluent/fluent-bit:3.0"}
+                ]}}},
+                "status": {"numberReady": 4, "desiredNumberScheduled": 5}
+            }
+        ]});
+
+        let found = workloads_from(&list, &["registry.example.com".to_string()]);
+
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0], ObservedWorkload {
+            name: "api".into(),
+            kind: "Deployment".into(),
+            namespace: "staging".into(),
+            image: "registry.example.com/api:abc123".into(),
+            image_tag: Some("abc123".into()),
+            ready: 2,
+            desired: 3,
+            private: true,
+        });
+        assert_eq!((found[1].ready, found[1].desired, found[1].private), (0, 1, false));
+        assert_eq!(found[1].image_tag, None);
+        assert_eq!((found[2].ready, found[2].desired), (4, 5));
+    }
+
+    #[test]
+    fn an_empty_listing_is_no_workloads() {
+        assert!(workloads_from(&serde_json::json!({"items": []}), &[]).is_empty());
+        assert!(workloads_from(&serde_json::json!({}), &[]).is_empty());
     }
 
     #[test]
