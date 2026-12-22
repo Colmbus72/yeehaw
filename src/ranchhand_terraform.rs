@@ -70,7 +70,9 @@ fn get_resource_mapping(resource_type: &str) -> Option<&'static ResourceMapping>
         ("aws_db_instance", ResourceMapping {
             yeehaw_type: "critter",
             service: "postgresql",
-            get_endpoint: |attrs| attrs["endpoint"].as_str().map(|s| s.to_string()),
+            // `endpoint` is `host:port` here; `address` is the host alone, and
+            // the port has its own field.
+            get_endpoint: |attrs| attrs["address"].as_str().or_else(|| attrs["endpoint"].as_str()).map(|s| s.to_string()),
             get_port: |attrs| attrs["port"].as_u64().map(|p| p as u16),
         }),
         ("aws_rds_cluster", ResourceMapping {
@@ -138,9 +140,18 @@ fn get_resource_mapping(resource_type: &str) -> Option<&'static ResourceMapping>
 // Helper functions
 // ============================================================================
 
-fn fetch_state_from_s3(bucket: &str, key: &str, region: &str) -> Result<TerraformState, String> {
+/// Bounds every aws call, so an unreachable endpoint fails in seconds.
+const AWS_TIMEOUTS: &str = "--cli-connect-timeout 10 --cli-read-timeout 30";
+
+/// ` --region <region>`, or nothing when the ranch hand names none and the aws
+/// CLI's own default applies.
+fn region_arg(region: Option<&str>) -> String {
+    region.map(|r| format!(" --region {}", shell_escape(r))).unwrap_or_default()
+}
+
+fn fetch_state_from_s3(bucket: &str, key: &str, region: Option<&str>) -> Result<TerraformState, String> {
     let s3_path = format!("s3://{}/{}", bucket, key);
-    let cmd = format!("aws s3 cp {} - --region {}", shell_escape(&s3_path), shell_escape(region));
+    let cmd = format!("aws s3 cp {} - {}{}", shell_escape(&s3_path), AWS_TIMEOUTS, region_arg(region));
 
     let output = Command::new("sh")
         .args(["-c", &cmd])
@@ -149,7 +160,7 @@ fn fetch_state_from_s3(bucket: &str, key: &str, region: &str) -> Result<Terrafor
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("Failed to fetch Terraform state from S3: {}", stderr));
+        return Err(format!("Failed to fetch Terraform state from S3: {}", stderr.trim()));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -229,8 +240,7 @@ fn load_state(config: &serde_yaml::Value) -> Result<TerraformState, String> {
     if backend == "s3" {
         let bucket = config["bucket"].as_str().ok_or("S3 backend requires bucket")?;
         let key = config["key"].as_str().ok_or("S3 backend requires key")?;
-        let region = config["region"].as_str().ok_or("S3 backend requires region")?;
-        fetch_state_from_s3(bucket, key, region)
+        fetch_state_from_s3(bucket, key, config["region"].as_str())
     } else {
         let local_path = config["local_path"].as_str().ok_or("Local backend requires local_path")?;
         read_state_from_file(local_path)
@@ -362,22 +372,10 @@ pub fn sync_terraform_resources(ranchhand: &RanchHand) -> Result<TerraformSyncRe
     Ok(TerraformSyncResult { critters, barns })
 }
 
-/// Test S3 access for Terraform state
-pub fn test_s3_access(bucket: &str, key: &str, region: &str) -> bool {
-    let s3_path = format!("s3://{}/{}", bucket, key);
-    let cmd = format!("aws s3 ls {} --region {}", shell_escape(&s3_path), shell_escape(region));
-
-    Command::new("sh")
-        .args(["-c", &cmd])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
 /// List available Terraform state files in an S3 bucket prefix
 pub fn list_s3_state_files(bucket: &str, prefix: &str, region: &str) -> Vec<String> {
     let s3_path = format!("s3://{}/{}", bucket, prefix);
-    let cmd = format!("aws s3 ls {} --recursive --region {}", shell_escape(&s3_path), shell_escape(region));
+    let cmd = format!("aws s3 ls {} --recursive {}{}", shell_escape(&s3_path), AWS_TIMEOUTS, region_arg(Some(region)));
 
     let output = match Command::new("sh").args(["-c", &cmd]).output() {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),

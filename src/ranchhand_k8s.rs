@@ -130,7 +130,14 @@ fn kubectl<T: serde::de::DeserializeOwned>(
     if let Some(kp) = kubeconfig_path {
         cmd_str.push_str(&format!(" --kubeconfig={}", shell_escape(kp)));
     }
-    cmd_str.push_str(&format!(" --context={} {} -o json", shell_escape(context), args));
+    // Bounded: an unreachable cluster otherwise holds the caller for the
+    // minutes kubectl spends retrying.
+    cmd_str.push_str(&format!(
+        " --context={} --request-timeout={} {} -o json",
+        shell_escape(context),
+        REQUEST_TIMEOUT,
+        args
+    ));
 
     let output = Command::new("sh")
         .args(["-c", &cmd_str])
@@ -139,11 +146,20 @@ fn kubectl<T: serde::de::DeserializeOwned>(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("kubectl command failed: {}", stderr));
+        return Err(format!("kubectl command failed: {}", last_line(&stderr)));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     serde_json::from_str(&stdout).map_err(|e| format!("Failed to parse kubectl output: {}", e))
+}
+
+/// How long one kubectl request may take before it is given up on.
+const REQUEST_TIMEOUT: &str = "10s";
+
+/// kubectl logs every retry before the line that says what went wrong; the
+/// last line is the one worth showing.
+fn last_line(stderr: &str) -> &str {
+    stderr.trim().lines().last().unwrap_or("").trim()
 }
 
 fn is_private_image(image: &str, private_registries: &[String]) -> bool {
@@ -178,6 +194,23 @@ fn derive_service_name(image: &str) -> String {
 // ============================================================================
 // Public API
 // ============================================================================
+
+/// The kubectl context a ranch hand's config names. Required: falling back to
+/// whatever context happens to be current would read some other cluster.
+pub fn context_of(config: &serde_yaml::Value) -> Result<&str, String> {
+    config["context"]
+        .as_str()
+        .filter(|c| !c.is_empty())
+        .ok_or_else(|| "This ranch hand has no kubectl context set".to_string())
+}
+
+/// Image prefixes that mark a workload as the user's own, from the config.
+pub fn private_registries_of(config: &serde_yaml::Value) -> Vec<String> {
+    config["private_registries"]
+        .as_sequence()
+        .map(|seq| seq.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default()
+}
 
 /// Discover available resources from a K8s cluster
 pub fn discover_k8s_resources(
@@ -244,12 +277,9 @@ pub fn discover_k8s_resources(
 /// Sync resources from K8s cluster based on ranch hand configuration
 pub fn sync_k8s_resources(ranchhand: &RanchHand) -> Result<K8sSyncResult, String> {
     let config = &ranchhand.config;
-    let context = config["context"].as_str().ok_or("Missing context in ranchhand config")?;
+    let context = context_of(config)?;
     let kubeconfig_path = config["kubeconfig_path"].as_str();
-    let private_registries: Vec<String> = config["private_registries"]
-        .as_sequence()
-        .map(|seq| seq.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-        .unwrap_or_default();
+    let private_registries = private_registries_of(config);
 
     let source_tag = format!("ranchhand:{}", ranchhand.name);
 
@@ -261,9 +291,7 @@ pub fn sync_k8s_resources(ranchhand: &RanchHand) -> Result<K8sSyncResult, String
     let mut all_pods: Vec<K8sPod> = Vec::new();
     if !ranchhand.herd.is_empty() {
         let pod_cmd = format!("get pods -n {}", shell_escape(&ranchhand.herd));
-        if let Ok(resp) = kubectl::<K8sListResponse<K8sPod>>(context, &pod_cmd, kubeconfig_path) {
-            all_pods = resp.items;
-        }
+        all_pods = kubectl::<K8sListResponse<K8sPod>>(context, &pod_cmd, kubeconfig_path)?.items;
     }
 
     // Create barns from nodes
@@ -423,4 +451,29 @@ pub fn get_current_kubectl_context(kubeconfig_path: Option<&str>) -> Option<Stri
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(yaml: &str) -> serde_yaml::Value {
+        serde_yaml::from_str(yaml).unwrap()
+    }
+
+    /// An unset context must not fall back to whichever cluster kubectl is
+    /// currently pointed at.
+    #[test]
+    fn a_missing_or_blank_context_is_refused() {
+        assert!(context_of(&config("{}")).is_err());
+        assert!(context_of(&config("context: ''")).is_err());
+        assert_eq!(context_of(&config("context: staging")).unwrap(), "staging");
+    }
+
+    #[test]
+    fn a_kubectl_failure_is_reported_by_its_last_line() {
+        let stderr = "E1 retrying\nE2 retrying\nUnable to connect to the server: i/o timeout\n";
+        assert_eq!(last_line(stderr), "Unable to connect to the server: i/o timeout");
+        assert_eq!(last_line(""), "");
+    }
 }

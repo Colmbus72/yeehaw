@@ -103,7 +103,7 @@ impl HerdDetailView {
         let livestock_panel = Panel {
             title: "Livestock",
             focused: self.focused_panel == FocusedPanel::Livestock,
-            hints: Some("[n] add  [d] remove"),
+            hints: None,
         };
         let livestock_inner = livestock_panel.render(frame, panels[0]);
 
@@ -135,7 +135,7 @@ impl HerdDetailView {
         let critters_panel = Panel {
             title: "Critters",
             focused: self.focused_panel == FocusedPanel::Critters,
-            hints: Some("[n] add  [d] remove"),
+            hints: None,
         };
         let critters_inner = critters_panel.render(frame, panels[1]);
 

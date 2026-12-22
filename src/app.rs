@@ -1575,12 +1575,12 @@ fn apply_project_action(app: &mut App, project: Project, action: ProjectAction) 
                     }
                 }
             }
-            ProjectAction::CreateRanchHand { name, rh_type, herd } => {
+            ProjectAction::CreateRanchHand { name, rh_type, herd, source } => {
                 let mut rh = RanchHand {
                     name,
                     project: project.name.clone(),
+                    config: ranchhand_config(&rh_type, &source),
                     rh_type,
-                    config: serde_yaml::Value::Mapping(serde_yaml::Mapping::new()),
                     sync_settings: RanchHandSyncSettings {
                         auto_sync: false,
                         interval_minutes: None,
@@ -2062,6 +2062,26 @@ fn handle_wiki_input(app: &mut App, key: KeyCode) {
     }
 }
 
+/// A ranch hand's config, from the one line the create form asks for: a
+/// kubectl context, or a Terraform state file as `s3://bucket/key` or a path.
+fn ranchhand_config(rh_type: &str, source: &str) -> serde_yaml::Value {
+    let mut config = serde_yaml::Mapping::new();
+    let mut set = |key: &str, value: &str| {
+        config.insert(key.into(), value.into());
+    };
+    if rh_type == "kubernetes" {
+        set("context", source);
+    } else if let Some((bucket, key)) = source.strip_prefix("s3://").and_then(|rest| rest.split_once('/')) {
+        set("backend", "s3");
+        set("bucket", bucket);
+        set("key", key);
+    } else {
+        set("backend", "local");
+        set("local_path", &expand_path(source));
+    }
+    serde_yaml::Value::Mapping(config)
+}
+
 fn handle_herd_detail_input(app: &mut App, key: KeyCode) {
     if let AppView::Herd { ref project, ref herd } = app.view {
         let project = project.clone();
@@ -2485,7 +2505,9 @@ pub enum ProjectAction {
     CreateHerd(String), // herd name
     UpdateProject(Project),
     SelectRanchHand(String), // ranchhand name
-    CreateRanchHand { name: String, rh_type: String, herd: String },
+    /// `source` is what the create form asked for last: a kubectl context, or
+    /// where a Terraform state file lives.
+    CreateRanchHand { name: String, rh_type: String, herd: String, source: String },
 }
 
 pub enum BarnAction {
@@ -2789,8 +2811,6 @@ fn get_bottom_bar_items(view: &AppView) -> Vec<(&'static str, &'static str)> {
         ],
         AppView::Herd { .. } => vec![
             ("Tab", "switch panel"),
-            ("n", "add"),
-            ("d", "remove"),
             ("Esc", "back"),
         ],
         AppView::SessionGrid => vec![
@@ -4278,6 +4298,7 @@ mod tests {
                 name: "cluster".into(),
                 rh_type: "terraform".into(),
                 herd: "elsewhere".into(),
+                source: "state.tfstate".into(),
             },
         );
 
@@ -4285,6 +4306,22 @@ mod tests {
         let reloaded = config::load_ranchhands().into_iter().find(|r| r.name == "cluster").unwrap();
         assert_eq!(reloaded.id.as_ref(), Some(&id), "ranchhand uuid must not be re-minted");
         assert_eq!(reloaded.herd, "infra", "ranchhand must not be rewritten");
+    }
+
+    /// The create form asks one question; this is what it turns into.
+    #[test]
+    fn the_create_forms_source_line_becomes_the_ranch_hands_config() {
+        let k8s = ranchhand_config("kubernetes", "staging");
+        assert_eq!(k8s["context"].as_str(), Some("staging"));
+
+        let s3 = ranchhand_config("terraform", "s3://example-bucket/env/prod.tfstate");
+        assert_eq!(s3["backend"].as_str(), Some("s3"));
+        assert_eq!(s3["bucket"].as_str(), Some("example-bucket"));
+        assert_eq!(s3["key"].as_str(), Some("env/prod.tfstate"));
+
+        let local = ranchhand_config("terraform", "/srv/infra/terraform.tfstate");
+        assert_eq!(local["backend"].as_str(), Some("local"));
+        assert_eq!(local["local_path"].as_str(), Some("/srv/infra/terraform.tfstate"));
     }
 
     #[test]

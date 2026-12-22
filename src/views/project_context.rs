@@ -46,6 +46,7 @@ enum InputMode {
     NewRhName,
     NewRhType,
     NewRhHerd,
+    NewRhSource,
 }
 
 pub struct ProjectContextView {
@@ -603,11 +604,19 @@ impl ProjectContextView {
             }
             InputMode::NewRhHerd => {
                 self.new_rh_herd = value;
-                let name = self.new_rh_name.clone();
-                let rh_type = if self.new_rh_type == 0 { "terraform" } else { "kubernetes" }.to_string();
-                let herd = self.new_rh_herd.clone();
-                self.reset_forms();
-                return ProjectAction::CreateRanchHand { name, rh_type, herd };
+                self.input_mode = InputMode::NewRhSource;
+                self.text_input = TextInput::new("");
+            }
+            // What the ranch hand reads. Required: without it there is
+            // nothing to discover, and no other screen can set it.
+            InputMode::NewRhSource => {
+                if !value.is_empty() {
+                    let name = self.new_rh_name.clone();
+                    let rh_type = if self.new_rh_type == 0 { "terraform" } else { "kubernetes" }.to_string();
+                    let herd = self.new_rh_herd.clone();
+                    self.reset_forms();
+                    return ProjectAction::CreateRanchHand { name, rh_type, herd, source: value };
+                }
             }
             InputMode::NewHerdName => {
                 if !value.is_empty() {
@@ -765,7 +774,7 @@ impl ProjectContextView {
                 self.render_provider_select(frame, area, "Ranch Hand Type", &[
                     ("Terraform", "Sync infrastructure from Terraform state"),
                     ("Kubernetes", "Sync resources from K8s cluster"),
-                ], self.new_rh_type, "Step 2/3");
+                ], self.new_rh_type, "Step 2/4");
                 return;
             }
             InputMode::EditIssueProvider => {
@@ -797,8 +806,12 @@ impl ProjectContextView {
             InputMode::EditSummary => ("Edit Project", "Summary:", "Step 3/6"),
             InputMode::EditColor => ("Edit Project", "Color (hex):", "Step 4/6"),
             InputMode::NewHerdName => ("New Herd", "Name:", "Step 1/1"),
-            InputMode::NewRhName => ("New Ranch Hand", "Name:", "Step 1/3"),
-            InputMode::NewRhHerd => ("New Ranch Hand", "Herd name:", "Step 3/3"),
+            InputMode::NewRhName => ("New Ranch Hand", "Name:", "Step 1/4"),
+            InputMode::NewRhHerd => ("New Ranch Hand", "Herd name:", "Step 3/4"),
+            InputMode::NewRhSource if self.new_rh_type == 0 => {
+                ("New Ranch Hand", "State file (s3://bucket/key or a path):", "Step 4/4")
+            }
+            InputMode::NewRhSource => ("New Ranch Hand", "kubectl context:", "Step 4/4"),
             InputMode::Normal | InputMode::EditIssueProvider | InputMode::EditWikiProvider | InputMode::NewRhType => return,
         };
 

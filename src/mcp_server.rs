@@ -355,6 +355,18 @@ struct CreateRanchHandParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+struct UpdateRanchHandParams {
+    /// RanchHand name
+    name: String,
+    /// New config, replacing the old one. Kubernetes: context, kubeconfig_path,
+    /// private_registries. Terraform: backend (s3 or local), bucket, key,
+    /// region, local_path.
+    config: Option<serde_json::Value>,
+    /// New herd name
+    herd: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct DiscoverRanchHandResourcesParams {
     /// RanchHand name
     name: String,
@@ -1442,6 +1454,28 @@ impl YeehawServer {
         }
     }
 
+    #[tool(description = "Update a ranch hand's config or herd")]
+    async fn update_ranchhand(&self, params: Parameters<UpdateRanchHandParams>) -> Result<CallToolResult, McpError> {
+        let p = params.0;
+        let mut rh = match find_ranchhand(&p.name) {
+            Some(rh) => rh,
+            None => return err_text(&format!("RanchHand '{}' not found", p.name)),
+        };
+        if let Some(config) = p.config {
+            rh.config = match serde_json::from_value(config) {
+                Ok(c) => c,
+                Err(e) => return err_text(&format!("Invalid config: {}", e)),
+            };
+        }
+        if let Some(herd) = p.herd {
+            rh.herd = herd;
+        }
+        match config::save_ranchhand(&mut rh) {
+            Ok(()) => ok_json(&rh),
+            Err(e) => err_text(&format!("Failed: {}", e)),
+        }
+    }
+
     #[tool(description = "Delete a ranch hand")]
     async fn delete_ranchhand(&self, params: Parameters<DeleteConfirmParams>) -> Result<CallToolResult, McpError> {
         let p = params.0;
@@ -1463,12 +1497,12 @@ impl YeehawServer {
         };
 
         if rh.rh_type == "kubernetes" {
-            let context = rh.config["context"].as_str().unwrap_or("");
+            let context = match ranchhand_k8s::context_of(&rh.config) {
+                Ok(c) => c,
+                Err(e) => return err_text(&e),
+            };
             let kubeconfig = rh.config["kubeconfig_path"].as_str();
-            let registries: Vec<String> = rh.config["private_registries"]
-                .as_sequence()
-                .map(|seq| seq.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-                .unwrap_or_default();
+            let registries = ranchhand_k8s::private_registries_of(&rh.config);
 
             match ranchhand_k8s::discover_k8s_resources(context, kubeconfig, &registries) {
                 Ok(result) => ok_json(&result),
@@ -1489,7 +1523,7 @@ impl YeehawServer {
         }
     }
 
-    #[tool(description = "Select which herds/namespaces to sync from a ranch hand")]
+    #[tool(description = "Set the herd a ranch hand syncs into. A ranch hand has one herd: the first name given is used")]
     async fn select_ranchhand_herds(&self, params: Parameters<SelectRanchHandHerdsParams>) -> Result<CallToolResult, McpError> {
         let p = params.0;
         let selected_herds: Vec<&str> = p.herds.split(',').map(|h| h.trim()).filter(|h| !h.is_empty()).collect();
@@ -1543,7 +1577,9 @@ impl YeehawServer {
             // than a throwaway clone.
             for barn in &mut result.barns {
                 if find_barn(&barn.name).is_none() {
-                    let _ = config::save_barn(barn);
+                    if let Err(e) = config::save_barn(barn) {
+                        return err_text(&format!("Failed to save barn '{}': {}", barn.name, e));
+                    }
                 }
             }
 
@@ -1575,8 +1611,12 @@ impl YeehawServer {
                 }
             }
 
-            let _ = config::save_project(&mut project);
-            let _ = config::update_ranchhand_last_sync(&rh_name);
+            if let Err(e) = config::save_project(&mut project) {
+                return err_text(&format!("Failed to save project '{}': {}", project.name, e));
+            }
+            if let Err(e) = config::update_ranchhand_last_sync(&rh_name) {
+                return err_text(&format!("Synced, but failed to record the sync time: {}", e));
+            }
 
             sync_summary = format!("Synced from K8s: {} barns, {} livestock, {} critters, {} herds",
                 result.barns.len(), result.livestock.len(), result.critters.len(), result.herds.len());
@@ -1590,7 +1630,9 @@ impl YeehawServer {
             // `result` keeps holding.
             for barn in &mut result.barns {
                 if find_barn(&barn.name).is_none() {
-                    let _ = config::save_barn(barn);
+                    if let Err(e) = config::save_barn(barn) {
+                        return err_text(&format!("Failed to save barn '{}': {}", barn.name, e));
+                    }
                 }
             }
 
@@ -1614,11 +1656,17 @@ impl YeehawServer {
                         tf_barn.critters.push(critter.clone());
                     }
                 }
-                let _ = config::save_barn(&mut tf_barn);
+                if let Err(e) = config::save_barn(&mut tf_barn) {
+                    return err_text(&format!("Failed to save barn '{}': {}", tf_barn.name, e));
+                }
             }
 
-            let _ = config::save_project(&mut project);
-            let _ = config::update_ranchhand_last_sync(&rh_name);
+            if let Err(e) = config::save_project(&mut project) {
+                return err_text(&format!("Failed to save project '{}': {}", project.name, e));
+            }
+            if let Err(e) = config::update_ranchhand_last_sync(&rh_name) {
+                return err_text(&format!("Synced, but failed to record the sync time: {}", e));
+            }
 
             sync_summary = format!("Synced from Terraform: {} barns, {} critters",
                 result.barns.len(), result.critters.len());
