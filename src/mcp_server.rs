@@ -648,6 +648,27 @@ fn find_ranchhand(name: &str) -> Option<types::RanchHand> {
     config::load_ranchhands().into_iter().find(|rh| rh.name == name)
 }
 
+/// Refuses a ranch hand nothing could show: what it observes appears in its
+/// herd, so the project and the herd have to exist.
+fn check_ranchhand_herd(rh: &types::RanchHand) -> Result<(), String> {
+    let project = find_project(&rh.project).ok_or_else(|| format!("Project '{}' not found", rh.project))?;
+    if !project.herds.iter().any(|h| h.name == rh.herd) {
+        return Err(format!(
+            "Herd '{}' not found in project '{}'. Create it with create_herd first",
+            rh.herd, rh.project
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a config the ranch hand could never sync with.
+fn check_ranchhand_config(rh: &types::RanchHand) -> Result<(), String> {
+    if rh.rh_type == "kubernetes" && ranchhand_k8s::context_of(&rh.config).is_err() {
+        return Err("A kubernetes ranch hand needs config.context. get_kubectl_contexts lists them".to_string());
+    }
+    Ok(())
+}
+
 #[tool_router]
 impl YeehawServer {
     pub fn new() -> Self {
@@ -1451,6 +1472,9 @@ impl YeehawServer {
             created_at: None,
             updated_at: None,
         };
+        if let Err(e) = check_ranchhand_herd(&rh).and_then(|()| check_ranchhand_config(&rh)) {
+            return err_text(&e);
+        }
         if let Err(e) = config::create_ranchhand(&mut rh) {
             return err_text(&format!("Failed: {}", e));
         }
@@ -1472,9 +1496,15 @@ impl YeehawServer {
                 Ok(c) => c,
                 Err(e) => return err_text(&format!("Invalid config: {}", e)),
             };
+            if let Err(e) = check_ranchhand_config(&rh) {
+                return err_text(&e);
+            }
         }
         if let Some(herd) = p.herd {
             rh.herd = herd;
+            if let Err(e) = check_ranchhand_herd(&rh) {
+                return err_text(&e);
+            }
         }
         if let Err(e) = config::save_ranchhand(&mut rh) {
             return err_text(&format!("Failed: {}", e));
@@ -2659,6 +2689,48 @@ mod tests {
             assert_eq!(sh_capture(&script, Some(Path::new("/home/nobody")), None), "2",
                 "{value:?} did not stay one word per escaper");
         }
+    }
+
+    /// A ranch hand's observations show in its herd, so one made for a herd
+    /// that does not exist would sync and show nowhere.
+    #[test]
+    fn a_ranchhand_needs_its_herd_and_a_cluster_to_watch() {
+        let _ranch = crate::testing::temp_ranch();
+        let server = YeehawServer::new();
+        let mut project: types::Project =
+            serde_yaml::from_str("name: shop\npath: ''\nherds:\n- name: staging\n").unwrap();
+        config::create_project(&mut project).unwrap();
+        let create = |herd: &str, config: serde_json::Value| {
+            call_tool(server.create_ranchhand(Parameters(CreateRanchHandParams {
+                name: "staging-cluster".into(),
+                project: "shop".into(),
+                rh_type: "kubernetes".into(),
+                config,
+                herd: herd.into(),
+            })))
+        };
+
+        let result = create("prod", serde_json::json!({"context": "staging-ctx"}));
+        assert!(text_of(&result).contains("create_herd"), "{}", text_of(&result));
+        let result = create("staging", serde_json::json!({}));
+        assert!(text_of(&result).contains("config.context"), "{}", text_of(&result));
+        assert!(config::load_ranchhands().is_empty());
+
+        let result = create("staging", serde_json::json!({"context": "staging-ctx"}));
+        assert!(!is_error(&result), "{}", text_of(&result));
+        // Its cluster got a barn, and with no namespaces set it watches the
+        // one named after its herd.
+        let rh = find_ranchhand("staging-cluster").unwrap();
+        assert_eq!(ranchhand::cluster_barn(&rh).unwrap().name, "staging-cluster");
+        assert_eq!(ranchhand_k8s::namespaces_of(&rh), vec!["staging".to_string()]);
+
+        let result = call_tool(server.update_ranchhand(Parameters(UpdateRanchHandParams {
+            name: "staging-cluster".into(),
+            config: None,
+            herd: Some("prod".into()),
+        })));
+        assert!(is_error(&result), "{}", text_of(&result));
+        assert_eq!(find_ranchhand("staging-cluster").unwrap().herd, "staging");
     }
 }
 
