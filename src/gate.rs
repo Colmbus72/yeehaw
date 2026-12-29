@@ -148,7 +148,7 @@ pub fn check(original: &str) -> Result<Allowed, String> {
         ["cowpoke", "agent", id] => {
             stdin.is_none() && (2..=40).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric())
         }
-        // The photo's bytes come on the channel's own input, not through printf.
+        // The file's bytes come on the channel's own input, not through printf.
         ["cowpoke", "upload", name, size] => {
             stdin.is_none()
                 && crate::cowpoke::valid_upload_name(name)
@@ -303,6 +303,20 @@ mod tests {
         let got = check(&app("cowpoke upload 2026-12-15-131200-1.jpg 48213", None)).unwrap();
         assert_eq!(got.args, args(&["cowpoke", "upload", "2026-12-15-131200-1.jpg", "48213"]));
         assert_eq!(got.stdin, None);
+    }
+
+    #[test]
+    fn lets_a_document_upload_through() {
+        let got = check(&app("cowpoke upload 2026-12-29-111800-orders.csv 48213", None)).unwrap();
+        assert_eq!(got.args, args(&["cowpoke", "upload", "2026-12-29-111800-orders.csv", "48213"]));
+        for ok in ["report.pdf", "notes.txt", "notes.md", "data.json", "book.xlsx"] {
+            assert!(check(&app(&format!("cowpoke upload 2026-12-29-111800-{ok} 20000000"), None)).is_ok(), "{ok}");
+        }
+        // Documents share the photo cap, not the video one.
+        assert!(check(&app("cowpoke upload 2026-12-29-111800-report.pdf 30000000", None)).is_err());
+        for bad in ["orders.CSV", "orders.csv.sh", "page.html", "my%20orders.csv", "..csv"] {
+            assert!(check(&app(&format!("cowpoke upload {bad} 10"), None)).is_err(), "{bad}");
+        }
     }
 
     #[test]

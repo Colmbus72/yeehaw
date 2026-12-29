@@ -487,19 +487,21 @@ fn queue(body: &str, raw: bool) -> Result<PathBuf> {
 }
 
 /// Send the cowpoke a message from `from`. Starts the cowpoke if it's asleep.
-// A photo from the phone. The phone's key can't open SFTP (the gate only runs
-// yeehaw commands), so the photo arrives as the bytes of one `cowpoke upload`.
-// The app can't close the channel's input, so it says up front how many bytes
-// to read.
+// A photo, video or document from the app. The app's key can't open SFTP (the
+// gate only runs yeehaw commands), so the file arrives as the bytes of one
+// `cowpoke upload`. The app can't close the channel's input, so it says up
+// front how many bytes to read.
 
-/// The largest photo `cowpoke upload` takes. The app sends JPEGs of a few
-/// hundred KB.
+/// The largest photo or document `cowpoke upload` takes. The app sends JPEGs
+/// of a few hundred KB.
 pub const UPLOAD_MAX: usize = 20 * 1024 * 1024;
 /// A screen recording or clip from the phone, already shrunk there.
 pub const VIDEO_MAX: usize = 200 * 1024 * 1024;
 
 const PHOTO_EXTS: [&str; 4] = [".jpg", ".jpeg", ".png", ".heic"];
 const VIDEO_EXTS: [&str; 3] = [".mp4", ".mov", ".m4v"];
+/// Documents the cowpoke can read as they are, or with a short script.
+const FILE_EXTS: [&str; 6] = [".csv", ".pdf", ".txt", ".md", ".json", ".xlsx"];
 
 pub fn is_video_name(name: &str) -> bool {
     VIDEO_EXTS.iter().any(|e| name.ends_with(e))
@@ -514,10 +516,10 @@ pub fn uploads_dir() -> PathBuf {
     dir().join("uploads")
 }
 
-/// A plain photo or video file name: no folders, no leading dot, nothing a
-/// shell or a path would read specially.
+/// A plain photo, video or document file name: no folders, no leading dot,
+/// nothing a shell or a path would read specially.
 pub fn valid_upload_name(name: &str) -> bool {
-    let ext_ok = PHOTO_EXTS.iter().chain(VIDEO_EXTS.iter()).any(|e| name.ends_with(e));
+    let ext_ok = PHOTO_EXTS.iter().chain(&VIDEO_EXTS).chain(&FILE_EXTS).any(|e| name.ends_with(e));
     (2..=80).contains(&name.len())
         && ext_ok
         && !name.starts_with('.')
@@ -525,13 +527,14 @@ pub fn valid_upload_name(name: &str) -> bool {
 }
 
 /// Reads exactly `size` bytes into `dir/name` and returns its path. A short
-/// read leaves no file behind.
+/// read leaves no file behind. A name already taken is never overwritten: the
+/// file is kept as `name-2`, `name-3`… and that path is the one returned.
 pub fn save_upload(dir: &Path, name: &str, size: usize, input: &mut impl std::io::Read) -> Result<PathBuf> {
-    anyhow::ensure!(valid_upload_name(name), "not a photo or video name: {name}");
+    anyhow::ensure!(valid_upload_name(name), "not a photo, video or document name: {name}");
     anyhow::ensure!(size <= upload_max(name), "too big: {size} bytes");
     std::fs::create_dir_all(dir)?;
-    let path = dir.join(name);
-    let tmp = dir.join(format!(".{name}.part"));
+    // Two uploads of one name may run at once; each needs its own part file.
+    let tmp = dir.join(format!(".{name}.{}.part", std::process::id()));
     // Streamed to disk: a video is too big to hold in memory first.
     let copied = (|| -> std::io::Result<u64> {
         let mut file = std::fs::File::create(&tmp)?;
@@ -544,8 +547,37 @@ pub fn save_upload(dir: &Path, name: &str, size: usize, input: &mut impl std::io
             anyhow::bail!("the upload arrived short");
         }
     }
-    std::fs::rename(&tmp, &path)?;
-    Ok(path)
+    match keep_as(&tmp, dir, name) {
+        Ok(path) => Ok(path),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e.into())
+        }
+    }
+}
+
+/// Moves `tmp` to `dir/name`, or to the first free `stem-N.ext` when that is
+/// taken. A hard link fails if the name exists, so two uploads can't both
+/// claim one name.
+fn keep_as(tmp: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    for n in 1..=999 {
+        let path = dir.join(if n == 1 { name.to_string() } else { format!("{stem}-{n}.{ext}") });
+        match std::fs::hard_link(tmp, &path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(tmp);
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            // A filesystem without hard links: settle for check, then move.
+            Err(_) if !path.exists() => {
+                std::fs::rename(tmp, &path)?;
+                return Ok(path);
+            }
+            Err(_) => continue,
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("too many uploads named {name}")))
 }
 
 pub fn say(from: &str, text: &str) -> Result<Delivery> {
@@ -1014,6 +1046,41 @@ mod tests {
         for bad in ["", ".jpg", "../a.jpg", "a/b.jpg", "a.sh", "a b.jpg", "a.jpg\n", &format!("{}.jpg", "x".repeat(80))] {
             assert!(!valid_upload_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn upload_names_may_be_documents() {
+        for ok in ["2026-12-29-111800-orders.csv", "2026-12-29-111800-Q4_report.v2.pdf", "a.txt", "notes.md", "b.json", "c.xlsx"] {
+            assert!(valid_upload_name(ok), "{ok}");
+            assert_eq!(upload_max(ok), UPLOAD_MAX, "{ok}");
+        }
+        for bad in [".csv", "../a.csv", "a/b.pdf", "my orders.csv", "a.csv.sh", "a.CSV", "a.html", "a.zip", "a.pdf;ls", "a$(x).pdf"] {
+            assert!(!valid_upload_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_name_keeps_both_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "2026-12-29-111800-orders.csv";
+        let first = save_upload(dir.path(), name, 5, &mut &b"a,b\n1"[..]).unwrap();
+        let second = save_upload(dir.path(), name, 5, &mut &b"a,b\n2"[..]).unwrap();
+        let third = save_upload(dir.path(), name, 5, &mut &b"a,b\n3"[..]).unwrap();
+        assert_eq!(first, dir.path().join(name));
+        assert_eq!(second, dir.path().join("2026-12-29-111800-orders-2.csv"));
+        assert_eq!(third, dir.path().join("2026-12-29-111800-orders-3.csv"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"a,b\n1");
+        assert_eq!(std::fs::read(&second).unwrap(), b"a,b\n2");
+        assert_eq!(std::fs::read(&third).unwrap(), b"a,b\n3");
+        // No part files left over.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn a_document_over_the_cap_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(save_upload(dir.path(), "a.pdf", UPLOAD_MAX + 1, &mut &b""[..]).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     use super::*;
