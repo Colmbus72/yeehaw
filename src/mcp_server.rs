@@ -482,7 +482,7 @@ struct StartSessionParams {
     prompt: String,
     /// Window name, short and specific (e.g. "porch-tests"). Default: <project>-<harness>
     name: Option<String>,
-    /// "claude" (default) or "codex", if installed on this barn
+    /// "claude" (default), "codex" or "grok", if installed on this barn
     harness: Option<String>,
 }
 
@@ -1753,12 +1753,12 @@ impl YeehawServer {
 
     // === Session Tools (see sessions.rs) ===
 
-    #[tool(description = "List the agent sessions on this barn (Claude and Codex windows in the yeehaw tmux session, not yours): id, window name, project@barn, status (working / waiting / needs you / error / unknown) with time since its last report, who opened it, and its folder")]
+    #[tool(description = "List the agent sessions on this barn (Claude, Codex and Grok windows in the yeehaw tmux session, not yours): id, window name, project@barn, status (working / waiting / needs you / error / unknown) with time since its last report, who opened it, and its folder")]
     async fn list_sessions(&self) -> Result<CallToolResult, McpError> {
         ok_text(&crate::sessions::list_text())
     }
 
-    #[tool(description = "Open a visible agent session (Claude, or Codex with harness: \"codex\") in a project's folder on this barn and give it a task, so long work (a build, a feature, an investigation) runs there and you stay free. The prompt goes in once the agent is ready. You get a message when it finishes its turn or hits a permission prompt; check on it with read_session, steer it with send_to_session. Returns its id")]
+    #[tool(description = "Open a visible agent session (Claude, or Codex or Grok with harness: \"codex\" / \"grok\") in a project's folder on this barn and give it a task, so long work (a build, a feature, an investigation) runs there and you stay free. The prompt goes in once the agent is ready. You get a message when it finishes its turn or hits a permission prompt; check on it with read_session, steer it with send_to_session. Returns its id")]
     async fn start_session(&self, params: Parameters<StartSessionParams>) -> Result<CallToolResult, McpError> {
         let p = params.0;
         match crate::sessions::start(&p.project, &p.prompt, p.name.as_deref(), p.harness.as_deref()) {

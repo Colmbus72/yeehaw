@@ -87,6 +87,7 @@ pub fn start(cowpoke: &CowpokeConfig) -> Result<u32> {
     let resume = match harness {
         Harness::Claude => has_conversation(&dir),
         Harness::Codex => codex_conversation(&dir).is_some(),
+        Harness::Grok => grok_conversation(&dir).is_some(),
     };
     let seen_file = dir.join(BRIEF_SEEN);
     let seen = std::fs::read_to_string(&seen_file).ok();
@@ -105,6 +106,7 @@ pub fn start(cowpoke: &CowpokeConfig) -> Result<u32> {
             command(&base, &brief, resume)
         }
         Harness::Codex => codex_command(&harness::codex_session_command(model.as_deref(), &brief)?, resume),
+        Harness::Grok => grok_command(&harness::grok_session_command(model.as_deref(), &brief)?, resume),
     };
 
     let out = Command::new("tmux")
@@ -177,6 +179,24 @@ fn codex_command(base: &str, resume: bool) -> String {
         "YEEHAW_COWPOKE={} {} -c check_for_update_on_startup=false",
         tmux::single_quote(&exe),
         base,
+    )
+}
+
+/// The Grok counterpart of [`command`]. `base` is
+/// `harness::grok_session_command`'s, with the brief as `--rules` and
+/// already without the update check.
+///
+/// Resuming is `grok --continue`: the most recent session for the working
+/// directory, which is the cowpoke's folder, so its own conversation.
+fn grok_command(base: &str, resume: bool) -> String {
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "yeehaw".into());
+    format!(
+        "YEEHAW_COWPOKE={} {}{}",
+        tmux::single_quote(&exe),
+        base,
+        if resume { " --continue" } else { "" },
     )
 }
 
@@ -296,6 +316,58 @@ fn first_record(path: &Path) -> Option<serde_json::Value> {
     let mut line = Vec::new();
     std::io::BufReader::new(file.take(1024 * 1024)).read_until(b'\n', &mut line).ok()?;
     serde_json::from_slice(&line).ok()
+}
+
+/// The cowpoke's Grok conversation, if it has had one: the file its updates
+/// are written to.
+pub fn grok_conversation(dir: &Path) -> Option<PathBuf> {
+    grok_conversation_in(&harness::grok_home().join("sessions"), dir)
+}
+
+/// The newest Grok session whose working directory was `dir`.
+///
+/// Grok keeps each session in `sessions/<encoded cwd>/<id>/`, the working
+/// directory percent-encoded into the folder's name, and appends the
+/// conversation to `updates.jsonl` there. A resumed session goes on writing
+/// to its own folder, so the newest file is the one being written now.
+pub(crate) fn grok_conversation_in(sessions: &Path, dir: &Path) -> Option<PathBuf> {
+    let want: Vec<String> = std::iter::once(dir.to_path_buf())
+        .chain(dir.canonicalize().ok())
+        .map(|p| p.to_string_lossy().trim_end_matches('/').to_string())
+        .collect();
+    std::fs::read_dir(sessions)
+        .ok()?
+        .flatten()
+        .filter(|g| {
+            let cwd = percent_decode(&g.file_name().to_string_lossy());
+            want.iter().any(|w| w == cwd.trim_end_matches('/'))
+        })
+        .flat_map(|g| std::fs::read_dir(g.path()).into_iter().flatten().flatten())
+        .map(|s| s.path().join("updates.jsonl"))
+        .filter_map(|p| Some((std::fs::metadata(&p).and_then(|m| m.modified()).ok()?, p)))
+        .max_by_key(|(mtime, _)| *mtime)
+        .map(|(_, p)| p)
+}
+
+/// `%2F` → `/`. Anything that isn't a valid escape is kept as it is.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (b[i] == b'%').then(|| s.get(i + 1..i + 3)).flatten().and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Lay out the cowpoke's folder. Existing files are never overwritten: the
@@ -1388,6 +1460,36 @@ mod tests {
 
     /// The cowpoke's conversation is the newest interactive session recorded
     /// for its folder: not another folder's, not a `codex exec` run there.
+    #[test]
+    fn the_grok_conversation_is_the_newest_one_for_the_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().join("sessions");
+        let home = tmp.path().join("ranch/cowpoke");
+        std::fs::create_dir_all(&home).unwrap();
+        assert_eq!(grok_conversation_in(&sessions, &home), None, "no sessions at all");
+
+        let encode = |p: &Path| p.to_string_lossy().replace('%', "%25").replace('/', "%2F").replace(' ', "%20");
+        let write = |cwd: &Path, id: &str| {
+            let dir = sessions.join(encode(cwd)).join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("updates.jsonl"), "{}\n").unwrap();
+            dir.join("updates.jsonl")
+        };
+        write(&tmp.path().join("elsewhere"), "0a1b2c3d-0000-7000-8000-000000000001");
+        assert_eq!(grok_conversation_in(&sessions, &home), None, "another folder's session");
+        write(&home, "0a1b2c3d-0000-7000-8000-000000000002");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mine = write(&home, "0a1b2c3d-0000-7000-8000-000000000003");
+        assert_eq!(grok_conversation_in(&sessions, &home), Some(mine));
+    }
+
+    #[test]
+    fn percent_escapes_decode_and_strays_are_kept() {
+        assert_eq!(percent_decode("%2Fhome%2Fexample%2Fmy%20app"), "/home/example/my app");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("a%zzb%2"), "a%zzb%2");
+    }
+
     #[test]
     fn the_codex_conversation_is_the_newest_interactive_one_for_the_folder() {
         let tmp = tempfile::tempdir().unwrap();

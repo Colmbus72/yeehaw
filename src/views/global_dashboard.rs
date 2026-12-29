@@ -694,7 +694,7 @@ impl GlobalDashboard {
             InputMode::NewWormCommand => ("New Worm", "Command:", "Step 2/3"),
             InputMode::NewWormSchedule => ("New Worm", "Schedule (cron):", "Step 3/3"),
             InputMode::HireCowpokeName => ("Hire a cowpoke", "Name:", "this barn's own agent session"),
-            InputMode::HireCowpokeHarness => ("Hire a cowpoke", "Run on (claude / codex):", "Step 2/2"),
+            InputMode::HireCowpokeHarness => ("Hire a cowpoke", "Run on (claude / codex / grok):", "Step 2/2"),
             InputMode::Normal => return,
         };
 

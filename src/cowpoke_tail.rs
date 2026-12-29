@@ -71,7 +71,13 @@ fn parser() -> fn(&str) -> Vec<Value> {
     match cowpoke::running_harness() {
         Harness::Claude => events_from_line,
         Harness::Codex => codex_events_from_line,
+        Harness::Grok => grok_events_from_line,
     }
+}
+
+/// Turn one line of a Grok session's `updates.jsonl` into events.
+pub fn grok_events_from_line(_line: &str) -> Vec<Value> {
+    Vec::new()
 }
 
 /// Turn one line of a Codex rollout into zero or more events: the same

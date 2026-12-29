@@ -112,7 +112,7 @@ fn handle_cowpoke_subcommand(args: &[String]) {
     };
     match args.get(2).map(|s| s.as_str()) {
         Some("hire") => {
-            let usage = || anyhow::anyhow!("usage: yeehaw cowpoke hire <name> [--harness claude|codex]");
+            let usage = || anyhow::anyhow!("usage: yeehaw cowpoke hire <name> [--harness claude|codex|grok]");
             let harness = match args.iter().position(|a| a == "--harness") {
                 Some(i) => match args.get(i + 1).and_then(|h| harness::Harness::parse(h)) {
                     Some(h) => h,
@@ -386,7 +386,7 @@ fn handle_cowpoke_subcommand(args: &[String]) {
             None => println!("no cowpoke"),
         },
         _ => {
-            eprintln!("Usage: yeehaw cowpoke <hire NAME [--harness claude|codex]|start|status|say [--from WHO|--to NAME] [TEXT]|tail --json [--lines N] [--follow]|answer allow|deny|choose CALL PICKS|agent ID|upload NAME BYTES|compact|deliver>");
+            eprintln!("Usage: yeehaw cowpoke <hire NAME [--harness claude|codex|grok]|start|status|say [--from WHO|--to NAME] [TEXT]|tail --json [--lines N] [--follow]|answer allow|deny|choose CALL PICKS|agent ID|upload NAME BYTES|compact|deliver>");
             eprintln!("  say reads TEXT from stdin when none is given. WHO defaults to {}.", cowpoke::OWNER);
             eprintln!("Mail between cowpokes: yeehaw cowpoke <pair NAME USER@HOST[:PORT]|key|trust KEY --as NAME|untrust NAME|trusted|neighbor add|remove|list|ping NAME>");
             std::process::exit(1);

@@ -242,7 +242,7 @@ fn get_hotkey_groups(scope: &str, agents: &[HarnessKey]) -> Vec<HotkeyGroup> {
                 title: "Session Grid",
                 keys: owned(&[
                     ("1-9", "Jump to that session"),
-                    ("c", "Agent sessions only (Claude, Codex)"),
+                    ("c", "Agent sessions only (Claude, Codex, Grok)"),
                     ("l", "Local sessions only"),
                     ("f", "Open the filter"),
                     ("v / Esc", "Back"),

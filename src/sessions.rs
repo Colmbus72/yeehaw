@@ -380,7 +380,7 @@ pub fn project_dir(project: &str) -> Result<(crate::types::Project, String)> {
 pub fn check_harness(harness: Option<&str>, offered: impl Fn(Harness) -> bool) -> Result<Harness> {
     let h = match harness.map(|h| h.trim().to_lowercase()).filter(|h| !h.is_empty()) {
         None => Harness::Claude,
-        Some(h) => Harness::parse(&h).with_context(|| format!("unknown harness '{h}'; use \"claude\" or \"codex\""))?,
+        Some(h) => Harness::parse(&h).with_context(|| format!("unknown harness '{h}'; use \"claude\", \"codex\" or \"grok\""))?,
     };
     anyhow::ensure!(offered(h), "{} isn't installed on this barn", h.label());
     Ok(h)
@@ -399,9 +399,9 @@ pub fn start(project: &str, prompt: &str, name: Option<&str>, harness: Option<&s
     let env = [(MAIL_ENV, exe.as_str()), ("YEEHAW_HOME", ranch.as_str())];
     let context = crate::context::build_project_context(&p);
     let model = crate::harness::configured_model(harness);
-    // Codex takes its prompt on the command line (see the module note);
-    // Claude takes it from the mail its SessionStart hook delivers.
-    let argv_prompt = (harness == Harness::Codex).then_some(prompt);
+    // Codex and Grok take their prompt on the command line (see the module
+    // note); Claude takes it from the mail its SessionStart hook delivers.
+    let argv_prompt = (harness != Harness::Claude).then_some(prompt);
     // Taken before the window exists: anything its hooks log is from then on.
     let opened_at = now();
     let index =

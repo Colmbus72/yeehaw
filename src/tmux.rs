@@ -665,7 +665,8 @@ pub fn create_agent_window_with_env(
 /// For Codex, whose `SessionStart` hook only runs at the first turn: a
 /// session started without a prompt never reports in, so mail queued for
 /// that hook would never go. Claude reports in at startup and takes its
-/// first prompt from its hook instead, so this is Codex-only.
+/// first prompt from its hook instead. Grok takes its prompt this way too:
+/// `grok -- "prompt"` opens the session and submits it as the first turn.
 pub fn create_agent_window_with_prompt(
     harness: Harness,
     model: Option<&str>,
@@ -679,6 +680,10 @@ pub fn create_agent_window_with_prompt(
         Harness::Claude => claude_session_command(model, context),
         Harness::Codex => {
             let base = crate::harness::codex_session_command(model, context)?;
+            crate::harness::with_initial_prompt(&base, prompt, Some(&crate::harness::spill_dir()))?
+        }
+        Harness::Grok => {
+            let base = crate::harness::grok_session_command(model, context)?;
             crate::harness::with_initial_prompt(&base, prompt, Some(&crate::harness::spill_dir()))?
         }
     };
@@ -793,11 +798,12 @@ pub(crate) fn set_window_type_pub(window_index: u32, window_type: &str) {
     set_window_type(window_index, window_type)
 }
 
-/// Window types that run a coding agent (Claude Code or Codex) and so report
+/// Window types that run a coding agent (Claude Code, Codex or Grok) and so report
 /// status through the hook script's signal files.
 pub(crate) fn is_agent_type(window_type: &str) -> bool {
     window_type == Harness::Claude.name()
         || window_type == Harness::Codex.name()
+        || window_type == Harness::Grok.name()
         || window_type == crate::cowpoke::WINDOW_TYPE
 }
 

@@ -3,12 +3,12 @@
 //! `c` on a project or livestock row has always started Claude Code there.
 //! A harness is the CLI behind such a key, and the user maps keys to harnesses
 //! on the Harnesses page (`a` on the dashboard). Out of the box the only
-//! mapping is `c → claude`; Codex is offered once the user adds it there.
-//! Either is offered only while its CLI is on PATH.
+//! mapping is `c → claude`; Codex and Grok are offered once the user adds them
+//! there. Each is offered only while its CLI is on PATH.
 //!
 //! Accounts are each CLI's own business. Yeehaw starts the CLI with its MCP
 //! server, its status hooks and a short project context; signing in (`codex
-//! login`) and model defaults stay with the CLI's own config.
+//! login`, `grok login`) and model defaults stay with the CLI's own config.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,6 +24,7 @@ pub enum Harness {
     #[default]
     Claude,
     Codex,
+    Grok,
 }
 
 impl Harness {
@@ -31,20 +32,21 @@ impl Harness {
         *self == Harness::Claude
     }
 
-    /// The harness named `s` (`claude`, `Codex`), for typed input.
+    /// The harness named `s` (`claude`, `Codex`, `grok`), for typed input.
     pub fn parse(s: &str) -> Option<Harness> {
         Harness::ALL.into_iter().find(|h| h.name().eq_ignore_ascii_case(s.trim()))
     }
 
     /// Every harness, in the order the Harnesses page lists them.
-    pub const ALL: [Harness; 2] = [Harness::Claude, Harness::Codex];
+    pub const ALL: [Harness; 3] = [Harness::Claude, Harness::Codex, Harness::Grok];
 
     /// The config spelling, and also the tmux window type and the suffix of
-    /// the window name (`api-claude`, `api-codex`).
+    /// the window name (`api-claude`, `api-codex`, `api-grok`).
     pub fn name(self) -> &'static str {
         match self {
             Harness::Claude => "claude",
             Harness::Codex => "codex",
+            Harness::Grok => "grok",
         }
     }
 
@@ -52,6 +54,7 @@ impl Harness {
         match self {
             Harness::Claude => "Claude",
             Harness::Codex => "Codex",
+            Harness::Grok => "Grok",
         }
     }
 
@@ -65,6 +68,8 @@ impl Harness {
         match self {
             Harness::Claude => 'c',
             Harness::Codex => 'o',
+            // `g` already jumps to the top of those lists.
+            Harness::Grok => 'x',
         }
     }
 }
@@ -221,7 +226,7 @@ pub fn harness_for(keys: &[HarnessKey], key: char) -> Option<Harness> {
     keys.iter().find(|k| k.key == key).map(|k| k.harness)
 }
 
-/// `[c] claude  [o] codex` row actions, one per key.
+/// `[c] claude  [o] codex  [x] grok` row actions, one per key.
 pub fn row_actions(keys: &[HarnessKey]) -> Vec<crate::components::list::RowAction> {
     keys.iter()
         .map(|k| crate::components::list::RowAction {
@@ -375,7 +380,7 @@ pub(crate) fn compose_codex_command(model: Option<&str>, context: &str, spill: O
     Ok(parts.join(" "))
 }
 
-/// `cmd` (a Codex command line) with `prompt` as its first message: after
+/// `cmd` (a Codex or Grok command line) with `prompt` as its first message: after
 /// `--`, so a prompt that starts with `-` is still a prompt, not a flag. A
 /// long one goes through a file in `spill`, as in [`shell_arg`].
 pub(crate) fn with_initial_prompt(cmd: &str, prompt: Option<&str>, spill: Option<&Path>) -> Result<String> {
@@ -422,6 +427,161 @@ pub(crate) fn spill_dir() -> PathBuf {
 pub fn codex_session_command(model: Option<&str>, context: &str) -> Result<String> {
     write_codex_profile()?;
     compose_codex_command(model, context, Some(&spill_dir()))
+}
+
+// ============================================================================
+// Grok
+// ============================================================================
+
+/// The name Grok knows the yeehaw MCP server by. Its tools reach the model as
+/// `yeehaw__<tool>`.
+pub const GROK_MCP_SERVER: &str = "yeehaw";
+
+pub(crate) fn grok_home() -> PathBuf {
+    match std::env::var("GROK_HOME") {
+        Ok(h) if !h.trim().is_empty() => PathBuf::from(h),
+        _ => dirs::home_dir().unwrap_or_default().join(".grok"),
+    }
+}
+
+/// The hook file Yeehaw owns under Grok's home. Grok reads every `*.json` in
+/// its `hooks/` folder and trusts them without asking.
+pub fn grok_hooks_path() -> PathBuf {
+    grok_home().join("hooks").join("yeehaw.json")
+}
+
+/// Grok hook event, its matcher if it takes one, and the status the shared
+/// hook script records for it.
+///
+/// Grok's events are Claude's, plus two for a turn that did not complete:
+/// `StopCancelled` (interrupted, or its permission prompt declined) and
+/// `StopFailure` (an API error). No `Stop` follows either, so both put the
+/// session back to waiting.
+pub const GROK_HOOK_EVENTS: &[(&str, Option<&str>, &str)] = &[
+    ("SessionStart", None, "waiting"),
+    ("UserPromptSubmit", None, "working"),
+    ("PreToolUse", None, "working"),
+    ("PostToolUse", None, "working"),
+    ("Notification", Some("permission_prompt"), "needs"),
+    ("Notification", Some("idle_prompt"), "waiting"),
+    ("Stop", None, "waiting"),
+    ("StopCancelled", None, "waiting"),
+    ("StopFailure", None, "waiting"),
+    ("SessionEnd", None, "ended"),
+];
+
+/// The hook file's text: one group per entry of `hooks` (event, matcher,
+/// command), in the format Grok shares with Claude's settings.
+pub(crate) fn grok_hooks_json(hooks: &[(&str, Option<&str>, String)]) -> String {
+    let mut events = serde_json::Map::new();
+    for (event, matcher, command) in hooks {
+        let mut group = serde_json::json!({ "hooks": [{ "type": "command", "command": command }] });
+        if let Some(m) = matcher {
+            group["matcher"] = serde_json::json!(m);
+        }
+        if let serde_json::Value::Array(groups) =
+            events.entry(event.to_string()).or_insert_with(|| serde_json::json!([]))
+        {
+            groups.push(group);
+        }
+    }
+    serde_json::to_string_pretty(&serde_json::json!({ "hooks": events })).unwrap_or_default()
+}
+
+/// Write the hook file for this ranch. Rewritten before every launch, like
+/// the Codex profile, so it names the ranch of whoever launched last.
+///
+/// Grok has no flag that takes hooks for one session, so this file is read by
+/// every Grok session the user starts. The script keys on the tmux pane, so a
+/// session outside Yeehaw's tmux session shows up nowhere.
+fn write_grok_hooks() -> Result<()> {
+    let hooks: Vec<(&str, Option<&str>, String)> = GROK_HOOK_EVENTS
+        .iter()
+        .map(|(event, matcher, status)| (*event, *matcher, crate::hooks::hook_command_line(status, event)))
+        .collect();
+    let path = grok_hooks_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("couldn't create {}", dir.display()))?;
+    }
+    crate::store::write_atomic(&path, &grok_hooks_json(&hooks))
+        .with_context(|| format!("couldn't write {}", path.display()))
+}
+
+/// Whether Grok's `config.toml` already starts the yeehaw MCP server as
+/// `command mcp-server` for `ranch`.
+pub(crate) fn grok_mcp_registered(config: &str, command: &str, ranch: &str) -> bool {
+    let Ok(table) = toml::from_str::<toml::Table>(config) else { return false };
+    let Some(server) = table.get("mcp_servers").and_then(|s| s.get(GROK_MCP_SERVER)) else { return false };
+    let args: Vec<&str> = server
+        .get("args")
+        .and_then(|a| a.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    server.get("command").and_then(|c| c.as_str()) == Some(command)
+        && args == ["mcp-server"]
+        && server.get("enabled").and_then(|e| e.as_bool()) != Some(false)
+        && server.get("env").and_then(|e| e.get("YEEHAW_HOME")).and_then(|v| v.as_str()) == Some(ranch)
+}
+
+/// Make sure Grok starts the yeehaw MCP server.
+///
+/// Grok takes MCP servers only from its own `config.toml`: there is no flag
+/// or profile for one session, and its `GROK_CONFIG` overlay drops
+/// `mcp_servers`. That file is the user's, so it is changed through `grok mcp
+/// add`, which replaces the one entry and keeps the rest, and only when the
+/// entry is missing or names another binary or ranch.
+fn register_grok_mcp() -> Result<()> {
+    let command = crate::tmux::mcp_server_path();
+    let ranch = crate::config::yeehaw_dir().to_string_lossy().to_string();
+    let config = std::fs::read_to_string(grok_home().join("config.toml")).unwrap_or_default();
+    if grok_mcp_registered(&config, &command, &ranch) {
+        return Ok(());
+    }
+    let out = Command::new("grok")
+        .args(["mcp", "add", GROK_MCP_SERVER, "-e", &format!("YEEHAW_HOME={ranch}"), "--", &command, "mcp-server"])
+        .output()
+        .context("couldn't run `grok mcp add`")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "`grok mcp add` failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
+}
+
+/// The shell command a Grok window runs.
+///
+/// `--no-auto-update`: Grok checks for a new version when it starts, and a
+/// session opened with nobody watching must not sit on an update. `--allow`
+/// approves the yeehaw tools ahead of time, what `--allowedTools` does for
+/// Claude. The context goes in as `--rules`, which Grok adds to its own
+/// system prompt.
+///
+/// With `spill`, a long context is passed through a file there (see
+/// [`shell_arg`]) instead of inline.
+pub(crate) fn compose_grok_command(model: Option<&str>, context: &str, spill: Option<&Path>) -> Result<String> {
+    let mut parts: Vec<String> = vec![
+        "grok".into(),
+        "--no-auto-update".into(),
+        "--allow".into(),
+        single_quote(&format!("MCPTool({GROK_MCP_SERVER}__*)")),
+    ];
+    if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
+        parts.push("-m".into());
+        parts.push(single_quote(m));
+    }
+    if !context.is_empty() {
+        parts.push("--rules".into());
+        parts.push(shell_arg(context, spill)?);
+    }
+    Ok(parts.join(" "))
+}
+
+/// Write the hooks, register the MCP server, then return the command.
+pub fn grok_session_command(model: Option<&str>, context: &str) -> Result<String> {
+    write_grok_hooks()?;
+    register_grok_mcp()?;
+    compose_grok_command(model, context, Some(&spill_dir()))
 }
 
 #[cfg(test)]
@@ -540,7 +700,10 @@ mod tests {
 
     /// Split the command the way tmux's shell will and return codex's argv.
     fn sh_argv(cmd: &str) -> Vec<String> {
-        let args = cmd.strip_prefix("codex ").expect("command starts with codex");
+        let args = cmd
+            .strip_prefix("codex ")
+            .or_else(|| cmd.strip_prefix("grok "))
+            .expect("command starts with codex or grok");
         let out = std::process::Command::new("sh")
             .args(["-c", &format!("set -- {}; printf '%s\\0' \"$@\"", args)])
             .output()
@@ -618,6 +781,87 @@ mod tests {
             sh_argv(&compose_codex_command(None, "", None).unwrap()),
             vec!["-p", "yeehaw", "--dangerously-bypass-hook-trust"],
         );
+    }
+
+    // ----- Grok -----
+
+    /// Every event reaches the shared script with its status, and the two
+    /// kinds of notification Yeehaw cares about are told apart by matcher.
+    #[test]
+    fn the_grok_hook_file_names_every_event_and_matches_notifications() {
+        let hooks: Vec<(&str, Option<&str>, String)> = GROK_HOOK_EVENTS
+            .iter()
+            .map(|(event, matcher, status)| (*event, *matcher, format!("hook {status} {event}")))
+            .collect();
+        let v: serde_json::Value = serde_json::from_str(&grok_hooks_json(&hooks)).unwrap();
+        let h = &v["hooks"];
+        assert_eq!(h["SessionStart"][0]["hooks"][0]["type"], "command");
+        assert_eq!(h["SessionStart"][0]["hooks"][0]["command"], "hook waiting SessionStart");
+        assert!(h["SessionStart"][0].get("matcher").is_none(), "no matcher means every start");
+        assert_eq!(h["Stop"][0]["hooks"][0]["command"], "hook waiting Stop");
+        assert_eq!(h["StopCancelled"][0]["hooks"][0]["command"], "hook waiting StopCancelled");
+        assert_eq!(h["SessionEnd"][0]["hooks"][0]["command"], "hook ended SessionEnd");
+        let notes = h["Notification"].as_array().unwrap();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert_eq!(notes[0]["matcher"], "permission_prompt");
+        assert_eq!(notes[0]["hooks"][0]["command"], "hook needs Notification");
+        assert_eq!(notes[1]["matcher"], "idle_prompt");
+        assert_eq!(notes[1]["hooks"][0]["command"], "hook waiting Notification");
+    }
+
+    /// `grok mcp add` rewrites the user's config, so it runs only when the
+    /// entry is missing or points somewhere else.
+    #[test]
+    fn the_grok_mcp_entry_is_recognised_only_when_it_matches() {
+        let cfg = r#"
+[cli]
+installer = "internal"
+
+[mcp_servers.yeehaw]
+command = "/opt/example/bin/yeehaw"
+args = ["mcp-server"]
+enabled = true
+
+[mcp_servers.yeehaw.env]
+YEEHAW_HOME = "/home/example/.yeehaw"
+"#;
+        assert!(grok_mcp_registered(cfg, "/opt/example/bin/yeehaw", "/home/example/.yeehaw"));
+        assert!(!grok_mcp_registered(cfg, "/usr/local/bin/yeehaw", "/home/example/.yeehaw"), "another binary");
+        assert!(!grok_mcp_registered(cfg, "/opt/example/bin/yeehaw", "/home/example/other"), "another ranch");
+        assert!(!grok_mcp_registered(&cfg.replace("enabled = true", "enabled = false"), "/opt/example/bin/yeehaw", "/home/example/.yeehaw"));
+        assert!(!grok_mcp_registered("[cli]\ninstaller = \"internal\"\n", "/opt/example/bin/yeehaw", "/home/example/.yeehaw"));
+        assert!(!grok_mcp_registered("", "/opt/example/bin/yeehaw", "/home/example/.yeehaw"));
+        assert!(!grok_mcp_registered("not = [toml", "/opt/example/bin/yeehaw", "/home/example/.yeehaw"));
+    }
+
+    /// The context is free text and goes through tmux's shell on the way in;
+    /// it must reach Grok as the one `--rules` value it started as.
+    #[test]
+    fn the_grok_command_reaches_grok_as_intact_arguments() {
+        let ctx = "Project: it's \"api\"\nSummary: $(id) `id` \\ back\n  - Wiki";
+        let argv = sh_argv(&compose_grok_command(Some("example-model"), ctx, None).unwrap());
+        assert_eq!(
+            argv,
+            ["--no-auto-update", "--allow", "MCPTool(yeehaw__*)", "-m", "example-model", "--rules", ctx],
+        );
+        assert_eq!(
+            sh_argv(&compose_grok_command(None, "", None).unwrap()),
+            ["--no-auto-update", "--allow", "MCPTool(yeehaw__*)"],
+        );
+        let base = compose_grok_command(None, "", None).unwrap();
+        let prompt = "--help me with it's \"quotes\"\nand lines";
+        let argv = sh_argv(&with_initial_prompt(&base, Some(prompt), None).unwrap());
+        assert_eq!(&argv[argv.len() - 2..], ["--", prompt]);
+    }
+
+    #[test]
+    fn the_grok_hook_file_lives_under_grok_home() {
+        let path = grok_hooks_path();
+        assert!(path.ends_with("hooks/yeehaw.json"), "{}", path.display());
+        match std::env::var("GROK_HOME") {
+            Ok(h) if !h.trim().is_empty() => assert!(path.starts_with(h)),
+            _ => assert!(path.parent().unwrap().parent().unwrap().ends_with(".grok")),
+        }
     }
 
     #[test]

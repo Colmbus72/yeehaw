@@ -52,7 +52,9 @@ field() {
   printf '%s' "$INPUT" | grep -o "\"$1\" *: *\"[^\"]*\"" | head -n 1 \
     | sed -e 's/^[^:]*: *"//' -e 's/"$//' -e 's/\\*$//'
 }
+# Claude and Codex name these in snake_case, Grok in camelCase.
 TOOL=$(field tool_name)
+[ -n "$TOOL" ] || TOOL=$(field toolName)
 
 if [ "$TOOL" = "AskUserQuestion" ]; then
   if [ "$EVENT" = "PreToolUse" ]; then
@@ -79,13 +81,14 @@ else
   printf '{"status":"%s","updated":%s}\n' "$STATUS" "$NOW" > "$SIGNAL_FILE"
 fi
 
-# The cowpoke's own turn just ended (Stop, or Codex's Interrupt when the user
-# cut it short) or it just started: hand it the next
+# The cowpoke's own turn just ended (Stop, or when it was cut short or failed:
+# Codex's Interrupt, Grok's StopCancelled and StopFailure) or it just started:
+# hand it the next
 # queued message. YEEHAW_COWPOKE is set only in the cowpoke's window and names
 # the yeehaw binary that launched it. `--later` detaches a delivery that waits
 # a beat, so Claude is back at its prompt before anything is typed and the
 # delivery outlives this hook.
-if [ -n "${YEEHAW_COWPOKE:-}" ] && { [ "$EVENT" = "Stop" ] || [ "$EVENT" = "SessionStart" ] || [ "$EVENT" = "Interrupt" ]; } \
+if [ -n "${YEEHAW_COWPOKE:-}" ] && { [ "$EVENT" = "Stop" ] || [ "$EVENT" = "SessionStart" ] || [ "$EVENT" = "Interrupt" ] || [ "$EVENT" = "StopCancelled" ] || [ "$EVENT" = "StopFailure" ]; } \
    && ls "$RANCH_DIR/cowpoke/inbox/"*.msg >/dev/null 2>&1; then
   YEEHAW_HOME="$RANCH_DIR" "$YEEHAW_COWPOKE" cowpoke deliver --later </dev/null >/dev/null 2>&1
 fi
@@ -95,6 +98,7 @@ fi
 LINE="{\"v\":1,\"t\":$NOW,\"pane\":\"$PANE_ID\",\"event\":\"$EVENT\",\"status\":\"$STATUS\""
 CWD=$(field cwd)
 SID=$(field session_id)
+[ -n "$SID" ] || SID=$(field sessionId)
 [ -n "$TOOL" ] && LINE="$LINE,\"tool\":\"$TOOL\""
 [ -n "$CWD" ] && LINE="$LINE,\"cwd\":\"$CWD\""
 [ -n "$SID" ] && LINE="$LINE,\"session\":\"$SID\""
@@ -115,7 +119,7 @@ printf '%s}\n' "$LINE" >> "$EVENTS_DIR/$(date +%Y-%m-%d).jsonl"
 if [ -n "${YEEHAW_SESSION_MAIL:-}" ]; then
   SESSION_MAIL_DIR="$RANCH_DIR/session-mail/${PANE_ID//[^a-zA-Z0-9]/_}"
   SESSION_NOTICE=""
-  if { [ "$EVENT" = "Stop" ] || [ "$EVENT" = "SessionStart" ] || [ "$EVENT" = "Interrupt" ]; } \
+  if { [ "$EVENT" = "Stop" ] || [ "$EVENT" = "SessionStart" ] || [ "$EVENT" = "Interrupt" ] || [ "$EVENT" = "StopCancelled" ] || [ "$EVENT" = "StopFailure" ]; } \
      && ls "$SESSION_MAIL_DIR/"*.msg >/dev/null 2>&1; then
     YEEHAW_HOME="$RANCH_DIR" "$YEEHAW_SESSION_MAIL" session deliver --pane "$PANE_ID" --later </dev/null >/dev/null 2>&1
   elif [ "$EVENT" = "Stop" ]; then

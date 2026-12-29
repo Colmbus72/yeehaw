@@ -201,7 +201,7 @@ impl HarnessesView {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Accounts stay with each CLI: sign in with `codex login`, not here.",
+            "Accounts stay with each CLI: sign in with `codex login` or `grok login`, not here.",
             dim,
         )));
         lines.push(Line::from(""));
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn switching_codex_on_gives_it_o_and_off_removes_it() {
-        let mut v = HarnessesView::with_installed(harness::default_bindings(), vec![true, true]);
+        let mut v = HarnessesView::with_installed(harness::default_bindings(), vec![true, true, true]);
         v.handle_key(KeyCode::Char('j'));
         assert_eq!(
             saved(v.handle_key(KeyCode::Char(' '))),
@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn any_free_letter_can_be_chosen_and_a_reserved_one_cannot() {
-        let mut v = HarnessesView::with_installed(harness::default_bindings(), vec![true, true]);
+        let mut v = HarnessesView::with_installed(harness::default_bindings(), vec![true, true, true]);
         v.handle_key(KeyCode::Char('j'));
         v.handle_key(KeyCode::Char(' ')); // codex on, at o
 
@@ -283,7 +283,7 @@ mod tests {
     /// Giving Codex `c` swaps: Claude takes Codex's old key.
     #[test]
     fn taking_another_harness_key_swaps_the_two() {
-        let mut v = HarnessesView::with_installed(harness::default_bindings(), vec![true, true]);
+        let mut v = HarnessesView::with_installed(harness::default_bindings(), vec![true, true, true]);
         v.handle_key(KeyCode::Char('j'));
         v.handle_key(KeyCode::Char(' ')); // codex on, at o
         v.handle_key(KeyCode::Char('r'));
@@ -298,7 +298,7 @@ mod tests {
     /// to the first free letter.
     #[test]
     fn an_off_harness_taking_a_key_moves_the_holder_to_a_free_one() {
-        let mut v = HarnessesView::with_installed(harness::default_bindings(), vec![true, true]);
+        let mut v = HarnessesView::with_installed(harness::default_bindings(), vec![true, true, true]);
         v.handle_key(KeyCode::Char('j')); // codex, off
         v.handle_key(KeyCode::Char('r'));
         assert_eq!(
@@ -311,13 +311,13 @@ mod tests {
     fn a_configured_model_is_shown() {
         let mut bindings = harness::default_bindings();
         bindings.push(HarnessBinding { key: "o".into(), harness: Harness::Codex, model: Some("example-model".into()) });
-        let v = HarnessesView::with_installed(bindings, vec![true, true]);
+        let v = HarnessesView::with_installed(bindings, vec![true, true, true]);
         assert!(screen(&v).contains("example-model"));
     }
 
     #[test]
     fn a_harness_off_path_can_be_switched_on_and_says_why_it_is_not_offered() {
-        let mut v = HarnessesView::with_installed(harness::default_bindings(), vec![true, false]);
+        let mut v = HarnessesView::with_installed(harness::default_bindings(), vec![true, false, false]);
         v.handle_key(KeyCode::Char('j'));
         assert_eq!(saved(v.handle_key(KeyCode::Enter)).len(), 2);
         assert!(v.message.as_deref().unwrap_or("").contains("PATH"));
@@ -335,10 +335,11 @@ mod tests {
 
     #[test]
     fn the_page_draws_every_harness() {
-        let v = HarnessesView::with_installed(harness::default_bindings(), vec![true, false]);
+        let v = HarnessesView::with_installed(harness::default_bindings(), vec![true, false, false]);
         let screen = screen(&v);
         assert!(screen.contains("Claude"), "{screen}");
         assert!(screen.contains("Codex"), "{screen}");
+        assert!(screen.contains("Grok"), "{screen}");
         assert!(screen.contains("not on PATH"), "{screen}");
     }
 }

@@ -26,6 +26,8 @@ Config lives in `~/.yeehaw/`. Press `n` from the dashboard to create your first 
 
 Prefer Codex? Press `a` (agents) on the dashboard and switch it on: `o` (or any free letter you pick) then starts a Codex session the same way, with the same MCP server and status. Each agent's key appears only while its CLI is on PATH. Sign in with `codex login` first; Yeehaw leaves accounts to the CLI.
 
+Grok Build works the same way: switch it on there and `x` starts a Grok session. Sign in with `grok login` first. Grok has no per-session flag for MCP servers or hooks, so the first Grok session Yeehaw starts adds a `yeehaw` server to `~/.grok/config.toml` (through `grok mcp add`) and writes `~/.grok/hooks/yeehaw.json`.
+
 ## Features
 
 ```
@@ -103,7 +105,7 @@ Yeehaw reads your infrastructure; it does not apply it. What you write by hand i
 | `Esc` | back | `s` | shell / SSH |
 | `?` | help | `v` | session grid |
 | `q` | detach | `Q` | quit |
-| `a` | agents: which key opens Claude / Codex | | |
+| `a` | agents: which key opens Claude / Codex / Grok | | |
 
 From any window: `Ctrl+Y` dashboard · `Ctrl+H`/`Ctrl+L` prev/next window · `Ctrl+P` vault · `Ctrl+Q` home (local dashboard, from any session or barn)
 

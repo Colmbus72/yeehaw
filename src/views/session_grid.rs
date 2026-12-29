@@ -131,11 +131,11 @@ const STALE_NOTE: Color = Color::Rgb(190, 90, 80);
 
 /// The window types the filter can toggle. Order here is the order shown in the
 /// filter panel.
-pub const WINDOW_TYPES: &[&str] = &["claude", "codex", "shell", "ssh", "worm", "trail"];
+pub const WINDOW_TYPES: &[&str] = &["claude", "codex", "grok", "shell", "ssh", "worm", "trail"];
 
 const CLAUDE: &str = "claude";
 /// The coding-agent window types: what `c` narrows the grid to.
-const AGENT_TYPES: &[&str] = &[CLAUDE, "codex"];
+const AGENT_TYPES: &[&str] = &[CLAUDE, "codex", "grok"];
 /// Bucket for windows created before scope tagging existed.
 const UNTAGGED: &str = "untagged";
 
@@ -505,7 +505,7 @@ impl SessionGridView {
         cells
     }
 
-    /// Only coding-agent windows (Claude and Codex) showing.
+    /// Only coding-agent windows (Claude, Codex and Grok) showing.
     fn agents_only(&self) -> bool {
         self.active_types.len() == AGENT_TYPES.len()
             && AGENT_TYPES.iter().all(|t| self.active_types.contains(*t))

@@ -140,6 +140,8 @@ pub fn render(
                 Harness::Claude => " System Prompt ",
                 // Codex's `developer_instructions`, added to its own.
                 Harness::Codex => " Instructions ",
+                // Grok's `--rules`, added to its own system prompt.
+                Harness::Grok => " Rules ",
             },
             Style::default().fg(if left_focused { BRAND_COLOR } else { Color::DarkGray }),
         ))
