@@ -532,14 +532,11 @@ fn queued_from(from: &str) -> usize {
         .count()
 }
 
-/// sshd gives a forced command a thin PATH and no locale. The cowpoke's
-/// window is found and started through tmux, which needs both (see
-/// `gate::utf8_locale`). Set once, at the start of a single-threaded process.
+/// sshd gives a forced command a thin PATH. The cowpoke's window is found and
+/// started through tmux, which has to be on it. Set once, at the start of a
+/// single-threaded process.
 pub fn prepare_forced_env() {
     std::env::set_var("PATH", crate::gate::child_path());
-    if let Some(locale) = crate::gate::utf8_locale(|k| std::env::var(k).ok()) {
-        std::env::set_var("LC_ALL", locale);
-    }
 }
 
 // ---------------------------------------------------------------------------

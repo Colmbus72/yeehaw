@@ -46,6 +46,10 @@ mod views;
 use anyhow::Result;
 
 fn main() -> Result<()> {
+    // Before anything runs tmux, and while there is one thread. A desktop app,
+    // cron and a bare ssh command all start yeehaw without a locale.
+    gate::ensure_utf8_locale();
+
     // Ensure config directories exist.
     //
     // Must stay before `ratatui::init()` and the panic hook installed in

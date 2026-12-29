@@ -183,9 +183,6 @@ pub fn run() -> ! {
     let exe = std::env::current_exe().unwrap_or_else(|_| "yeehaw".into());
     let mut cmd = Command::new(exe);
     cmd.args(&allowed.args).env("PATH", child_path());
-    if let Some(locale) = utf8_locale(|k| std::env::var(k).ok()) {
-        cmd.env("LC_ALL", locale);
-    }
     match allowed.stdin {
         None => {
             use std::os::unix::process::CommandExt;
@@ -214,10 +211,10 @@ pub fn run() -> ! {
 
 /// The UTF-8 locale to force, when the session hasn't one.
 ///
-/// sshd runs forced commands with no locale at all, and tmux then prints the
-/// tabs in `list-windows -F` as `_`. Yeehaw couldn't read its own window list,
-/// took the cowpoke for asleep and started a second one on every message.
-pub(crate) fn utf8_locale(var: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+/// Outside tmux and without one, tmux prints the tabs in `list-windows -F` as
+/// `_`. Yeehaw then couldn't read its own window list, took the cowpoke for
+/// asleep and started a second one.
+fn utf8_locale(var: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
     // The first of these that is set decides, as it does for tmux.
     let current = ["LC_ALL", "LC_CTYPE", "LANG"].iter().find_map(|k| var(k).filter(|v| !v.is_empty()));
     let utf8 = current.map(|v| {
@@ -228,6 +225,14 @@ pub(crate) fn utf8_locale(var: impl Fn(&str) -> Option<String>) -> Option<&'stat
         return None;
     }
     Some(if cfg!(target_os = "macos") { "en_US.UTF-8" } else { "C.UTF-8" })
+}
+
+/// Give this process, and every tmux it runs, a UTF-8 locale. Called once, at
+/// the start of `main`, so no way of starting yeehaw can miss it.
+pub fn ensure_utf8_locale() {
+    if let Some(locale) = utf8_locale(|k| std::env::var(k).ok()) {
+        std::env::set_var("LC_ALL", locale);
+    }
 }
 
 /// sshd gives forced commands a thin PATH; yeehaw needs tmux and friends.

@@ -362,24 +362,37 @@ pub(crate) fn parse_window_line(line: &str) -> Option<TmuxWindow> {
     })
 }
 
+/// The windows, or none when they can't be read: for drawing, not deciding.
 pub fn list_yeehaw_windows() -> Vec<TmuxWindow> {
+    window_list().unwrap_or_default().lines().filter_map(parse_window_line).collect()
+}
+
+/// The windows, or why they couldn't be read. For anything that acts on a
+/// window being absent: "couldn't look" must not pass for "isn't there".
+pub fn read_yeehaw_windows() -> Result<Vec<TmuxWindow>> {
+    parse_window_list(&window_list()?)
+}
+
+fn window_list() -> Result<String> {
     let output = Command::new("tmux")
         .args([
             "list-windows", "-t", YEEHAW_SESSION,
             "-F", WINDOW_LIST_FORMAT,
         ])
-        .output();
+        .output()
+        .context("couldn't run tmux")?;
+    if !output.status.success() {
+        anyhow::bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
 
-    let output = match output {
-        Ok(o) if o.status.success() => o,
-        _ => return vec![],
-    };
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
+/// Every line has to read: one that doesn't may be the window looked for.
+fn parse_window_list(stdout: &str) -> Result<Vec<TmuxWindow>> {
     stdout
         .lines()
         .filter(|l| !l.is_empty())
-        .filter_map(parse_window_line)
+        .map(|l| parse_window_line(l).with_context(|| format!("can't read tmux's window list: {l}")))
         .collect()
 }
 
@@ -1493,6 +1506,16 @@ mod tests {
         assert_eq!(w.index, 2);
         assert_eq!(w.window_type, "");
         assert_eq!(w.project, "");
+    }
+
+    #[test]
+    fn a_window_list_that_cannot_be_read_is_not_an_empty_one() {
+        let good = "1\tcowpoke-dusty\t0\t%1\ttitle\tclaude\t0\tcowpoke\t\t\n";
+        assert_eq!(parse_window_list(good).unwrap().len(), 1);
+        assert!(parse_window_list("").unwrap().is_empty());
+        // What tmux prints without a UTF-8 locale: tabs as underscores.
+        assert!(parse_window_list(&good.replace('\t', "_")).is_err());
+        assert!(parse_window_list(&format!("{good}2_cowpoke-dusty_0\n")).is_err());
     }
 
     #[test]

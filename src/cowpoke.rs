@@ -68,8 +68,14 @@ pub(crate) fn require_installed(harness: Harness, offered: impl Fn(Harness) -> b
 
 /// Start the cowpoke's session unless it is already running. Returns its
 /// window index either way. Never moves the tmux client.
+///
+/// There is one cowpoke, so looking for its window and opening one is a single
+/// step under a lock: the dashboard, a message and the daily compact can all
+/// ask at once. If the windows can't be read, nothing is started.
 pub fn start(cowpoke: &CowpokeConfig) -> Result<u32> {
-    if let Some(w) = find_window(&tmux::list_yeehaw_windows()) {
+    let _lock = StartLock::take(&dir())?;
+    let windows = tmux::read_yeehaw_windows().context("can't tell whether the cowpoke is running")?;
+    if let Some(w) = find_window(&windows) {
         return Ok(w.index);
     }
     let harness = cowpoke.harness;
@@ -901,6 +907,23 @@ pub(crate) fn type_into(pane: &str, body: &str, raw: bool) -> Result<()> {
     // Let Claude's input box take the text before Enter submits it.
     std::thread::sleep(std::time::Duration::from_millis(400));
     run(&["send-keys", "-t", pane, "Enter"])
+}
+
+/// Held while the cowpoke's window is looked for and opened. The system lets
+/// go of it when the holder exits, however it exits.
+struct StartLock(#[allow(dead_code)] std::fs::File);
+
+impl StartLock {
+    fn take(dir: &Path) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        std::fs::create_dir_all(dir)?;
+        let file = std::fs::File::create(dir.join(".start.lock")).context("can't lock the cowpoke's start")?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error()).context("can't lock the cowpoke's start");
+        }
+        Ok(Self(file))
+    }
 }
 
 /// One delivery at a time. A lock older than 30s belongs to a sender that
