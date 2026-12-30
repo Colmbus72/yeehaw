@@ -509,7 +509,11 @@ fn not_ready(pane: &str, read_box: fn(&str) -> Option<String>) -> Option<String>
         Some(SessionStatus::Working) => return Some("it's busy with a turn".into()),
         _ => return Some("it hasn't reported in yet".into()),
     }
-    if cowpoke::capture_screen(pane).and_then(|s| read_box(&s)).is_some_and(|t| !t.is_empty()) {
+    let screen = cowpoke::capture_screen(pane).unwrap_or_default();
+    if cowpoke::shows_session_list(&screen) {
+        return Some("its window is showing Claude's list of sessions, not its conversation".into());
+    }
+    if read_box(&screen).is_some_and(|t| !t.is_empty()) {
         return Some("something is typed in its box".into());
     }
     None

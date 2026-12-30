@@ -20,6 +20,8 @@
 //! {"type":"answer","id":"answer:toolu_…","t":…,"call":"toolu_…","answers":[{"question":"Which fruit?",
 //!  "header":"Fruit","answer":"Apple"}]}
 //! {"type":"compacted","t":…}
+//! {"type":"inbox","t":…,"messages":[{"id":"…","t":…,"from":"owner","text":"…","state":"queued"},
+//!  {"from":"owner","text":"…","state":"handed"}]}
 //! {"type":"ping","t":…}
 //! ```
 //!
@@ -27,6 +29,11 @@
 //! the cowpoke's tmux window. A tool's result is cut to its first lines, so it
 //! can be inspected without flooding the phone. Thinking and Claude's own
 //! bookkeeping records are left out.
+//!
+//! `inbox` is every message the cowpoke hasn't read yet, sent once at the start
+//! and again whenever that changes. `queued` is still in Yeehaw's inbox, and
+//! `yeehaw cowpoke now <id>` hands it over mid-turn; `handed` is typed in, and
+//! read at the cowpoke's next step. A message that has been read is a `message`.
 //!
 //! A `question` is Claude's multiple-choice question (AskUserQuestion) while
 //! its dialog is open; `yeehaw cowpoke choose` answers it. It comes from the
@@ -305,6 +312,22 @@ pub fn events_from_line(line: &str) -> Vec<Value> {
     let uuid = rec["uuid"].as_str().unwrap_or("").to_string();
     let mut out = Vec::new();
     match rec["type"].as_str() {
+        // Claude's own queue, for messages typed while it works. Taken back
+        // out by `track_handed`.
+        Some("queue-operation") => {
+            out.push(json!({"type":QUEUE_OP,"op":rec["operation"],"content":rec["content"]}));
+        }
+        // A message typed while Claude works, once the model has it.
+        Some("attachment")
+            if rec["attachment"]["type"] == "queued_command" && rec["attachment"]["commandMode"] == "prompt" =>
+        {
+            let a = &rec["attachment"];
+            let text = plain_text(&a["prompt"]);
+            if !text.trim().is_empty() && a["origin"]["kind"].as_str().is_none_or(|k| k == "human") {
+                let (from, body) = unwrap_envelope(text.trim());
+                out.push(json!({"type":"message","id":uuid,"t":t,"from":from,"text":body}));
+            }
+        }
         Some("system") if rec["subtype"] == "compact_boundary" => {
             out.push(json!({"type":"compacted","t":t}));
         }
@@ -356,16 +379,7 @@ pub fn events_from_line(line: &str) -> Vec<Value> {
                     return out;
                 }
             }
-            let text = match &rec["message"]["content"] {
-                Value::String(s) => s.clone(),
-                Value::Array(blocks) => blocks
-                    .iter()
-                    .filter(|b| b["type"] == "text")
-                    .filter_map(|b| b["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                _ => String::new(),
-            };
+            let text = plain_text(&rec["message"]["content"]);
             let text = text.trim();
             // Tool results come back as user records with no text; slash
             // commands and their output are Claude's own bookkeeping.
@@ -402,6 +416,70 @@ pub fn events_from_line(line: &str) -> Vec<Value> {
         _ => {}
     }
     out
+}
+
+/// A message's text: a string, or its text blocks.
+fn plain_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+const QUEUE_OP: &str = "queue-op";
+
+/// Takes the queue records out of `events` and keeps `handed`, the (sender,
+/// text) of what Claude holds unread, in step with them. `enqueue` and `remove`
+/// carry the text; `dequeue` takes the front.
+fn track_handed(events: &mut Vec<Value>, handed: &mut Vec<(String, String)>) {
+    events.retain(|e| {
+        if e["type"] != QUEUE_OP {
+            return true;
+        }
+        let item = unwrap_envelope(e["content"].as_str().unwrap_or("").trim());
+        match e["op"].as_str() {
+            Some("enqueue") => handed.push(item),
+            Some("remove") => {
+                if let Some(i) = handed.iter().position(|h| *h == item) {
+                    handed.remove(i);
+                }
+            }
+            Some("dequeue") if !handed.is_empty() => {
+                handed.remove(0);
+            }
+            _ => {}
+        }
+        false
+    });
+}
+
+/// The `inbox` event's messages: those typed in but not read, then those
+/// waiting in the inbox, oldest first.
+fn waiting_messages(state: &str, handed: &[(String, String)]) -> Value {
+    let queued: Vec<Value> = cowpoke::pending()
+        .iter()
+        .filter_map(|p| {
+            let id = cowpoke::message_id(p)?;
+            let (from, text) = unwrap_envelope(std::fs::read_to_string(p).ok()?.trim());
+            let t = id.split('-').next().and_then(|n| n.parse::<u128>().ok()).unwrap_or(0) / 1_000_000_000;
+            // Without an envelope it's Yeehaw's own note, not a message.
+            (from != "window").then(|| json!({"id":id,"t":t as u64,"from":from,"text":text,"state":"queued"}))
+        })
+        .collect();
+    // At its prompt it has read everything. And for a moment while it's typed
+    // in, a message is in both places.
+    let unread = handed.iter().filter(|(from, text)| {
+        state != "waiting" && state != "asleep" && from != "window" && !queued.iter().any(|q| q["from"] == **from && q["text"] == **text)
+    });
+    let mut all: Vec<Value> = unread.map(|(from, text)| json!({"from":from,"text":text,"state":"handed"})).collect();
+    all.extend(queued);
+    Value::Array(all)
 }
 
 /// `<ranch-message from="worm:x" at="…">\nbody\n</ranch-message>` → ("worm:x", "body").
@@ -556,7 +634,9 @@ pub fn print_agent(agent: &str) -> Result<()> {
     );
     let path = transcript().context("no cowpoke conversation on this barn")?;
     let mut out = std::io::stdout().lock();
-    for e in agent_events(&path, agent)? {
+    let mut events = agent_events(&path, agent)?;
+    track_handed(&mut events, &mut Vec::new());
+    for e in events {
         emit(&mut out, &e)?;
     }
     Ok(())
@@ -657,6 +737,7 @@ pub fn tail(lines: usize, follow: bool) -> Result<()> {
     let barn = crate::config::this_machine_label().unwrap_or_default();
     let (mut state, mut ask, pane) = current_state();
     let mut answered = HashSet::new();
+    let mut handed = Vec::new();
     let mut out = std::io::stdout().lock();
     emit(&mut out, &json!({"type":"hello","barn":barn,"name":name,"state":state}))?;
 
@@ -668,13 +749,16 @@ pub fn tail(lines: usize, follow: bool) -> Result<()> {
     if let Some(path) = &file {
         let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let start = len.saturating_sub(BACKLOG_BYTES);
-        let (events, end, _) = read_from(path, start, start > 0, parse)?;
+        let (mut events, end, _) = read_from(path, start, start > 0, parse)?;
+        track_handed(&mut events, &mut handed);
         for e in events.iter().skip(events.len().saturating_sub(lines)) {
             emit(&mut out, e)?;
         }
         note_results(&events, &mut answered);
         offset = end;
     }
+    let mut inbox = waiting_messages(&state, &handed);
+    emit(&mut out, &json!({"type":"inbox","t":now(),"messages":inbox}))?;
     // The question last sent, so each is sent once.
     let mut asked = open_question(&state, pane.as_deref(), &answered);
     if let Some(q) = &asked {
@@ -701,10 +785,12 @@ pub fn tail(lines: usize, follow: bool) -> Result<()> {
                 file = newest;
                 parse = parser();
                 offset = 0;
+                handed.clear();
             }
         }
         if let Some(path) = &file {
-            let (events, end, _) = read_from(path, offset, false, parse)?;
+            let (mut events, end, _) = read_from(path, offset, false, parse)?;
+            track_handed(&mut events, &mut handed);
             for e in &events {
                 emit(&mut out, e)?;
             }
@@ -721,6 +807,14 @@ pub fn tail(lines: usize, follow: bool) -> Result<()> {
             state = s;
             ask = a;
             emit(&mut out, &json!({"type":"state","t":now(),"state":state,"ask":ask}))?;
+        }
+        if state == "waiting" {
+            handed.clear();
+        }
+        let waiting = waiting_messages(&state, &handed);
+        if waiting != inbox {
+            inbox = waiting;
+            emit(&mut out, &json!({"type":"inbox","t":now(),"messages":inbox}))?;
         }
         if last_ping.elapsed() > Duration::from_secs(30) {
             emit(&mut out, &json!({"type":"ping","t":now()}))?;
@@ -837,6 +931,69 @@ mod tests {
         assert_eq!(e[0]["text"], "Build failed.\nSee log.");
         assert_eq!(e[0]["id"], "u1");
         assert_eq!(e[0]["t"], 1797284421);
+    }
+
+    /// Typed while Claude works, a message is recorded as an attachment
+    /// once the model gets it, never as a user turn.
+    #[test]
+    fn a_message_taken_in_mid_turn_is_a_message() {
+        let att = |kind: &str, mode: &str| line(json!({"type":"attachment","uuid":"q1","timestamp":"2026-12-14T21:40:21.656Z",
+            "attachment":{"type":kind,"commandMode":mode,"origin":{"kind":"human"},
+                "prompt":"<ranch-message from=\"owner\" at=\"2026-12-14 14:40\">\nuse the blue one\n</ranch-message>"}}));
+        let e = events_from_line(&att("queued_command", "prompt"));
+        assert_eq!(e, [json!({"type":"message","id":"q1","t":1797284421,"from":"owner","text":"use the blue one"})]);
+        assert!(events_from_line(&att("queued_command", "task-notification")).is_empty());
+        assert!(events_from_line(&att("file", "prompt")).is_empty());
+    }
+
+    /// Between being typed in and being read, a message sits in Claude's own
+    /// queue, which the transcript logs.
+    #[test]
+    fn a_message_typed_in_but_not_yet_read_is_tracked() {
+        let msg = |t: &str| format!("<ranch-message from=\"owner\" at=\"2026-12-14 14:40\">\n{t}\n</ranch-message>");
+        let op = |op: &str, text: Option<&str>| {
+            let mut v = json!({"type":"queue-operation","operation":op});
+            if let Some(t) = text { v["content"] = json!(t); }
+            events_from_line(&line(v))
+        };
+        let mut handed = Vec::new();
+        let mut feed = |events: Vec<Value>, handed: &mut Vec<(String, String)>| {
+            let mut events = events;
+            track_handed(&mut events, handed);
+            assert!(events.is_empty(), "bookkeeping never reaches the app");
+        };
+        let texts = |h: &[(String, String)]| h.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>();
+        feed(op("enqueue", Some(&msg("one"))), &mut handed);
+        feed(op("enqueue", Some("<task-notification>x</task-notification>")), &mut handed);
+        feed(op("enqueue", Some(&msg("two"))), &mut handed);
+        feed(op("enqueue", Some(&msg("three"))), &mut handed);
+        feed(op("remove", Some(&msg("two"))), &mut handed);
+        // `dequeue` names nothing: it takes the front, here "one", then the notice.
+        feed(op("dequeue", None), &mut handed);
+        feed(op("dequeue", None), &mut handed);
+        assert_eq!(texts(&handed), ["three"]);
+    }
+
+    #[test]
+    fn the_inbox_event_lists_what_is_still_waiting() {
+        crate::testing::with_temp_ranch(|_| {
+            crate::config::ensure_config_dirs();
+            assert_eq!(waiting_messages("working", &[]), json!([]));
+            let dir = cowpoke::inbox_dir();
+            std::fs::create_dir_all(&dir).unwrap();
+            let put = |name: &str, body: &str| std::fs::write(dir.join(name), body).unwrap();
+            put("000001797284421000000000-7.msg", &cowpoke::envelope("owner", "2026-12-14 14:40", "second"));
+            put("000001797284420000000000-7.msg", &cowpoke::envelope("worm:nightly", "2026-12-14 14:40", "first"));
+            put("raw-000001797284422000000000-7.msg", "/compact");
+            let handed = [("owner".to_string(), "typed in".to_string())];
+            assert_eq!(waiting_messages("working", &handed), json!([
+                {"from":"owner","text":"typed in","state":"handed"},
+                {"id":"000001797284420000000000-7","t":1797284420,"from":"worm:nightly","text":"first","state":"queued"},
+                {"id":"000001797284421000000000-7","t":1797284421,"from":"owner","text":"second","state":"queued"},
+            ]));
+            // At its prompt nothing is left unread, whatever an interrupted log says.
+            assert_eq!(waiting_messages("waiting", &handed).as_array().unwrap().len(), 2);
+        });
     }
 
     #[test]

@@ -470,9 +470,13 @@ pub fn status_line(name: &str, window: Option<&TmuxWindow>) -> String {
 // message in `inbox/`. Nothing runs in the background to deliver it: whoever
 // queues a message tries to deliver right away, and the cowpoke's own Stop and
 // SessionStart hooks (see `hooks.rs`) deliver the next one when a turn ends.
-// The TUI also tries every few seconds, in case a hook was missed. A message is
-// only typed in while the cowpoke sits at its prompt, never mid-turn or at a
-// permission prompt, where it would become the answer.
+// The TUI also tries every few seconds, in case a hook was missed. A message
+// waits for the turn to end, so a worm's or another cowpoke's mail doesn't
+// steer work in progress; then everything waiting goes in together, in order.
+// `cowpoke now ID` hands one over mid-turn: Claude and Codex both take text
+// typed while they work into the running turn, without interrupting it. Grok
+// doesn't, so it still gets one message per turn. Nothing is ever typed over a
+// draft or at a permission prompt.
 // ---------------------------------------------------------------------------
 
 pub fn inbox_dir() -> PathBuf {
@@ -659,18 +663,70 @@ fn keep_as(tmp: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
 }
 
 pub fn say(from: &str, text: &str) -> Result<Delivery> {
-    queue_message(from, text)?;
-    wake_and_deliver()
+    let path = queue_from(from, text)?;
+    // Others may be waiting too: the answer is about this message.
+    Ok(match wake_and_deliver()? {
+        _ if !path.exists() => Delivery::Delivered,
+        Delivery::Queued(why) => Delivery::Queued(why),
+        _ => Delivery::Queued("it goes in when the next turn ends".into()),
+    })
 }
 
 /// [`say`]'s first half: check the message and put it in the inbox.
 pub fn queue_message(from: &str, text: &str) -> Result<()> {
+    queue_from(from, text).map(|_| ())
+}
+
+fn queue_from(from: &str, text: &str) -> Result<PathBuf> {
     anyhow::ensure!(hired().is_some(), "no cowpoke hired on this barn: yeehaw cowpoke hire <name>");
     anyhow::ensure!(valid_from(from), "--from may only hold letters, digits, spaces and @:._-()");
     anyhow::ensure!(!text.trim().is_empty(), "nothing to say");
     let at = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
-    queue(&envelope(from, &at, text), false)?;
-    Ok(())
+    queue(&envelope(from, &at, text), false)
+}
+
+/// A waiting message's id, for `cowpoke now`: its file's name. None for a
+/// command such as `/compact`.
+pub fn message_id(msg: &Path) -> Option<String> {
+    msg.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|id| valid_id(id))
+}
+
+pub fn valid_id(id: &str) -> bool {
+    (1..=60).contains(&id.len()) && id.chars().all(|c| c.is_ascii_digit() || c == '-')
+}
+
+/// The waiting message `id` names; none if it has already gone in.
+fn take_waiting(id: &str) -> Result<Option<PathBuf>> {
+    anyhow::ensure!(valid_id(id), "not a message id: {id}");
+    Ok(Some(inbox_dir().join(format!("{id}.msg"))).filter(|p| p.exists()))
+}
+
+/// Hand one waiting message over now, mid-turn if need be, ahead of the rest,
+/// which keep their places.
+pub fn send_now(id: &str) -> Result<Delivery> {
+    anyhow::ensure!(hired().is_some(), "no cowpoke hired on this barn");
+    if take_waiting(id)?.is_none() {
+        return Ok(Delivery::Delivered);
+    }
+    if let Some(Err(e)) = ensure_running() {
+        return Ok(Delivery::Queued(format!("couldn't wake the cowpoke: {e}")));
+    }
+    // Someone asked for this one, so it waits a moment for a delivery under way.
+    let mut lock = DeliveryLock::take(&inbox_dir());
+    for _ in 0..20 {
+        if lock.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        lock = DeliveryLock::take(&inbox_dir());
+    }
+    if lock.is_none() {
+        return Ok(Delivery::Queued("another delivery is under way".into()));
+    }
+    match take_waiting(id)? {
+        Some(msg) => hand_over(&msg, true),
+        None => Ok(Delivery::Delivered),
+    }
 }
 
 /// Queue the daily `/compact`. Typed as a command, not wrapped.
@@ -687,45 +743,107 @@ pub fn wake_and_deliver() -> Result<Delivery> {
     deliver()
 }
 
-/// Hand the oldest queued message to the cowpoke if it's at its prompt.
-/// One per call: the rest follow, one per turn, from its Stop hook.
+/// Hand the waiting messages to the cowpoke if it's at its prompt, all of them
+/// and in order: the first starts a turn and the rest join it.
+///
+/// Not with `codex queue`. A turn that is interrupted, or whose approval is
+/// denied, leaves everything queued there until someone types in the box, and
+/// it shows nowhere. A message that stays in our inbox until it is typed is one
+/// that can't vanish.
 pub fn deliver() -> Result<Delivery> {
-    let Some(next) = pending().into_iter().next() else { return Ok(Delivery::Empty) };
-    let Some(_lock) = DeliveryLock::take(&inbox_dir()) else {
+    if pending().is_empty() {
+        return Ok(Delivery::Empty);
+    }
+    let Some(lock) = DeliveryLock::take(&inbox_dir()) else {
         return Ok(Delivery::Queued("another delivery is under way".into()));
     };
+    let mut started = false;
+    // Read again each time: another may arrive meanwhile.
+    while let Some(next) = pending().into_iter().next() {
+        lock.renew();
+        if started && !joins_a_turn(running_harness()) {
+            return Ok(Delivery::Queued("the cowpoke is busy; it gets this when its turn ends".into()));
+        }
+        // A command is a turn of its own.
+        if started && is_raw(&next) {
+            return Ok(Delivery::Queued("a command goes in first, once this turn ends".into()));
+        }
+        if let Delivery::Queued(why) = hand_over(&next, started)? {
+            return Ok(Delivery::Queued(why));
+        }
+        if is_raw(&next) && !pending().is_empty() {
+            return Ok(Delivery::Queued("a command went in first; this follows it".into()));
+        }
+        started = true;
+    }
+    Ok(Delivery::Delivered)
+}
+
+/// Type one message into the cowpoke's window and take it out of the inbox,
+/// or say why it waits. The caller holds the lock.
+fn hand_over(msg: &Path, mid_turn: bool) -> Result<Delivery> {
     let windows = tmux::list_yeehaw_windows();
     let Some(w) = find_window(&windows) else { return Ok(Delivery::Queued("the cowpoke is asleep".into())) };
-    if running_harness() == Harness::Codex {
-        return deliver_codex(&w.pane_id);
+    let harness = running_harness();
+    let status = crate::signals::read_signal_any_age(&w.pane_id).map(|s| s.status);
+    if let Some(why) = why_wait(harness, status, capture_screen(&w.pane_id).as_deref(), mid_turn) {
+        return Ok(Delivery::Queued(why.into()));
     }
-    use crate::signals::SessionStatus::*;
-    match crate::signals::read_signal_any_age(&w.pane_id).map(|s| s.status) {
-        Some(Waiting) | Some(Idle) => {}
-        Some(Needs) => return Ok(Delivery::Queued("the cowpoke is waiting on a permission prompt".into())),
-        Some(Working) => return Ok(Delivery::Queued("the cowpoke is busy; it gets this when its turn ends".into())),
-        _ => return Ok(Delivery::Queued("the cowpoke hasn't reported in yet".into())),
-    }
-    // Typing over a draft glues the message onto it and sends both, so a
-    // message waits while anything is typed in the box.
-    let read_box = box_reader(running_harness());
-    if capture_screen(&w.pane_id).and_then(|s| read_box(&s)).is_some_and(|t| !t.is_empty()) {
-        return Ok(Delivery::Queued("something is typed in the cowpoke's box; it gets this once that's sent".into()));
-    }
-    // Pending was read before the lock; another sender may have taken it.
-    let Ok(body) = std::fs::read_to_string(&next) else { return Ok(Delivery::Empty) };
-    let raw = is_raw(&next);
-    // Grok's `/compact` takes no instructions either, and refuses the line
-    // rather than sending it: only the command goes in.
-    let text = match (raw, running_harness()) {
-        (true, Harness::Grok) => body.split_whitespace().next().unwrap_or_default(),
+    let Ok(body) = std::fs::read_to_string(msg) else { return Ok(Delivery::Empty) };
+    let raw = is_raw(msg);
+    let text = match (raw, harness) {
+        // `/compact` takes no instructions in either: Codex would take the rest
+        // of the line as a prompt, and Grok refuses the line.
+        (true, Harness::Codex | Harness::Grok) => body.split_whitespace().next().unwrap_or_default(),
         _ => body.as_str(),
     };
-    if let Some(reason) = type_and_confirm(&w.pane_id, text, raw, read_box)? {
+    if let Some(reason) = type_and_confirm(&w.pane_id, text, raw, box_reader(harness), mid_turn)? {
         return Ok(Delivery::Queued(reason));
     }
-    let _ = std::fs::remove_file(&next);
+    let _ = std::fs::remove_file(msg);
     Ok(Delivery::Delivered)
+}
+
+/// Whether text typed while the agent works joins the turn under way. Grok
+/// holds it in a queue of its own instead, until its turn ends.
+fn joins_a_turn(harness: Harness) -> bool {
+    match harness {
+        Harness::Claude | Harness::Codex => true,
+        Harness::Grok => false,
+    }
+}
+
+/// Why a message can't be typed in right now, if it can't. `mid_turn`: it may
+/// join a turn under way.
+fn why_wait(harness: Harness, status: Option<crate::signals::SessionStatus>, screen: Option<&str>, mid_turn: bool) -> Option<&'static str> {
+    use crate::signals::SessionStatus::*;
+    match status {
+        Some(Waiting) | Some(Idle) => {}
+        Some(Needs) => return Some("the cowpoke is waiting on a permission prompt"),
+        Some(Working) if mid_turn && joins_a_turn(harness) => {}
+        Some(Working) => return Some("the cowpoke is busy; it gets this when its turn ends"),
+        // Codex runs its SessionStart hook at the first turn, not at startup.
+        None if harness == Harness::Codex => {}
+        _ => return Some("the cowpoke hasn't reported in yet"),
+    }
+    if screen.is_some_and(shows_session_list) {
+        return Some("the cowpoke's window is showing Claude's list of sessions; it gets this once its conversation is opened there");
+    }
+    match screen.and_then(box_reader(harness)) {
+        Some(typed) if typed.is_empty() => None,
+        // Typing over a draft glues the message onto it and sends both.
+        Some(_) => Some("something is typed in the cowpoke's box; it gets this once that's sent"),
+        // At its prompt, with a box drawn some other way.
+        None if harness != Harness::Codex && !mid_turn => None,
+        None => Some("a question or menu is open in its window; it gets this once that's closed"),
+    }
+}
+
+/// Whether the screen is Claude Code's list of sessions, which a window shows
+/// after its conversation moved to the background. Its box looks like the
+/// usual one, but what is typed there starts a new session.
+pub(crate) fn shows_session_list(screen: &str) -> bool {
+    screen.lines().any(|l| strip_sgr(l, true).trim_start_matches(['❯', ' ']).starts_with("describe a task for a new session"))
 }
 
 /// A command (`/compact`) to type as it is, rather than a message to paste.
@@ -735,13 +853,23 @@ fn is_raw(msg: &Path) -> bool {
 
 /// Type `body` into the pane and press Enter, then make sure it went in.
 /// `None` once it did; otherwise why it stays queued.
-fn type_and_confirm(pane: &str, body: &str, raw: bool, read_box: fn(&str) -> Option<String>) -> Result<Option<String>> {
+///
+/// `mid_turn`, a permission prompt can open at any moment, and there Enter
+/// could mean "Yes": it is only pressed while the box shows the text.
+fn type_and_confirm(pane: &str, body: &str, raw: bool, read_box: fn(&str) -> Option<String>, mid_turn: bool) -> Result<Option<String>> {
     let before = crate::signals::read_signal_any_age(pane).map(|s| s.updated).unwrap_or(0);
-    type_into(pane, body, raw)?;
+    let in_box = || capture_screen(pane).and_then(|s| read_box(&s)).is_some_and(|t| !t.is_empty());
+    type_text(pane, body, raw)?;
+    if mid_turn && !in_box() {
+        return Ok(Some("a prompt opened in its window just then; it stays queued".into()));
+    }
+    press_enter(pane)?;
     // Sent means the box emptied. If the Enter was lost, press it once more.
     // Not confirmed: the message stays queued rather than being dropped.
     if !submitted(pane, before, read_box) {
-        let _ = Command::new("tmux").args(["send-keys", "-t", pane, "Enter"]).output();
+        if !mid_turn || in_box() {
+            let _ = press_enter(pane);
+        }
         if !submitted(pane, before, read_box) {
             return Ok(Some("couldn't confirm the cowpoke took it; it stays queued".into()));
         }
@@ -749,35 +877,12 @@ fn type_and_confirm(pane: &str, body: &str, raw: bool, read_box: fn(&str) -> Opt
     Ok(None)
 }
 
-/// Codex's side of [`deliver`]: the same rule as Claude's, typed in only
-/// while the session sits at an empty prompt, one message per turn, the rest
-/// following from its hooks (Stop, SessionStart, and Interrupt, which ends a
-/// Codex turn the user cut short).
-///
-/// Not `codex queue`. That hands a message to the running session for after
-/// its current turn, but a turn that is interrupted, or whose approval is
-/// denied, leaves everything queued there until someone types in the box, and
-/// queued items show nowhere, the phone's tail included. A message that
-/// stays in our inbox until it is typed is one that can't vanish.
-fn deliver_codex(pane: &str) -> Result<Delivery> {
-    let Some(next) = pending().into_iter().next() else { return Ok(Delivery::Empty) };
-    // Another sender may have taken it since the list was read.
-    let Ok(body) = std::fs::read_to_string(&next) else { return Ok(Delivery::Empty) };
-    match type_into_codex(pane, &body, is_raw(&next))? {
-        None => {
-            let _ = std::fs::remove_file(&next);
-            Ok(Delivery::Delivered)
-        }
-        Some(why) => Ok(Delivery::Queued(format!("{why}; it gets this when its turn ends"))),
-    }
-}
-
 /// Type into Codex's input box, only while the session sits at an empty one.
 ///
 /// No signal at all is allowed here, unlike for Claude: Codex runs its
 /// `SessionStart` hook at the first turn, not at startup, so a fresh session
 /// reports nothing until something is typed into it.
-/// Shared with `crate::sessions`, so its reasons name no one in particular.
+/// For `crate::sessions`, so its reasons name no one in particular.
 pub(crate) fn type_into_codex(pane: &str, body: &str, raw: bool) -> Result<Option<String>> {
     use crate::signals::SessionStatus::*;
     match crate::signals::read_signal_any_age(pane).map(|s| s.status) {
@@ -793,7 +898,7 @@ pub(crate) fn type_into_codex(pane: &str, body: &str, raw: bool) -> Result<Optio
     // Codex's `/compact` takes no instructions; the rest of the line would be
     // a prompt of its own.
     let text = if raw { body.split_whitespace().next().unwrap_or_default() } else { body };
-    type_and_confirm(pane, text, raw, typed_in_codex_box)
+    type_and_confirm(pane, text, raw, typed_in_codex_box, false)
 }
 
 /// What is typed in Codex's input box: from the last line starting `›` to
@@ -998,14 +1103,25 @@ pub fn deliver_later() -> Result<()> {
 /// multi-line message in one prompt; a raw command (`/compact`) is typed
 /// literally so Claude reads it as a command.
 pub(crate) fn type_into(pane: &str, body: &str, raw: bool) -> Result<()> {
+    type_text(pane, body, raw)?;
+    press_enter(pane)
+}
+
+fn run_tmux(args: &[&str]) -> Result<()> {
+    let out = Command::new("tmux").args(args).output().context("tmux failed")?;
+    anyhow::ensure!(out.status.success(), "tmux {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
+    Ok(())
+}
+
+fn press_enter(pane: &str) -> Result<()> {
+    run_tmux(&["send-keys", "-t", pane, "Enter"])
+}
+
+/// [`type_into`] without the Enter.
+fn type_text(pane: &str, body: &str, raw: bool) -> Result<()> {
     let body = &without_controls(body);
-    let run = |args: &[&str]| -> Result<()> {
-        let out = Command::new("tmux").args(args).output().context("tmux failed")?;
-        anyhow::ensure!(out.status.success(), "tmux {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
-        Ok(())
-    };
     if raw {
-        run(&["send-keys", "-t", pane, "-l", body.trim()])?;
+        run_tmux(&["send-keys", "-t", pane, "-l", body.trim()])?;
     } else {
         use std::io::Write;
         let mut child = Command::new("tmux")
@@ -1015,11 +1131,11 @@ pub(crate) fn type_into(pane: &str, body: &str, raw: bool) -> Result<()> {
             .context("tmux load-buffer failed")?;
         child.stdin.take().context("no stdin")?.write_all(body.as_bytes())?;
         anyhow::ensure!(child.wait()?.success(), "tmux load-buffer failed");
-        run(&["paste-buffer", "-p", "-d", "-b", "yh-cowpoke", "-t", pane])?;
+        run_tmux(&["paste-buffer", "-p", "-d", "-b", "yh-cowpoke", "-t", pane])?;
     }
     // Let Claude's input box take the text before Enter submits it.
     std::thread::sleep(std::time::Duration::from_millis(400));
-    run(&["send-keys", "-t", pane, "Enter"])
+    Ok(())
 }
 
 /// Held while the cowpoke's window is looked for and opened. The system lets
@@ -1044,6 +1160,11 @@ impl StartLock {
 struct DeliveryLock(PathBuf);
 
 impl DeliveryLock {
+    /// Several messages can take longer than a dead sender's lock is given.
+    fn renew(&self) {
+        let _ = std::fs::write(&self.0, "");
+    }
+
     fn take(inbox: &Path) -> Option<Self> {
         let _ = std::fs::create_dir_all(inbox);
         let path = inbox.join(".deliver.lock");
@@ -1220,6 +1341,73 @@ mod tests {
     }
 
     use super::*;
+
+    /// Claude's list of sessions, which a window shows after its conversation
+    /// moved to the background. Its box starts a new session.
+    fn session_list() -> String {
+        let rule = "─".repeat(60);
+        format!("  Your session moved to the background · enter to open\n❯ ✻ mend the fence   ok done   0s\n{rule}\n\x1b[38;5;246m❯ \x1b[2mdescribe a task for a new session\x1b[0m\n{rule}\n  enter to return\n")
+    }
+
+    #[test]
+    fn a_message_waits_unless_the_box_is_free() {
+        use crate::signals::SessionStatus::*;
+        use Harness::*;
+        let empty = screen("\x1b[39m❯ ");
+        let draft = screen("\x1b[39m❯ half a thought");
+        let menu = "Do you want to proceed?\n❯ 1. Yes\n  2. No\n";
+        let why = |h, s, scr: &str, now| why_wait(h, s, Some(scr), now);
+
+        // At its prompt it takes a message either way.
+        assert_eq!(why(Claude, Some(Waiting), &empty, false), None);
+        assert_eq!(why(Claude, Some(Waiting), &empty, true), None);
+        // Mid-turn only when asked to.
+        assert!(why(Claude, Some(Working), &empty, false).unwrap().contains("busy"));
+        assert_eq!(why(Claude, Some(Working), &empty, true), None);
+        // Never over a draft, a permission prompt or an open question.
+        for now in [false, true] {
+            assert!(why(Claude, Some(Waiting), &draft, now).unwrap().contains("typed"));
+            assert!(why(Claude, Some(Needs), &empty, now).unwrap().contains("permission"));
+            assert!(why(Claude, Some(Waiting), &session_list(), now).unwrap().contains("list of sessions"));
+            assert!(why(Claude, None, &empty, now).unwrap().contains("reported in"));
+        }
+        assert!(why(Claude, Some(Working), &draft, true).unwrap().contains("typed"));
+        assert!(why(Claude, Some(Working), menu, true).unwrap().contains("open in its window"));
+
+        // Codex says nothing until its first turn, so no status is no reason.
+        let codex = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  gpt\n";
+        assert_eq!(why(Codex, None, codex, false), None);
+        assert_eq!(why(Codex, Some(Working), codex, true), None);
+        assert!(why(Codex, Some(Working), codex, false).unwrap().contains("busy"));
+        // Grok would hold it in a queue of its own.
+        let grok = "╭──────────╮\n│ ❯        │\n╰──────────╯\n";
+        assert_eq!(why(Grok, Some(Waiting), grok, false), None);
+        assert!(why(Grok, Some(Working), grok, true).unwrap().contains("busy"));
+        assert!(why(Codex, Some(Working), "› 1. Yes, proceed\n  2. No\n", true).is_some());
+    }
+
+    #[test]
+    fn a_waiting_message_has_an_id_that_send_now_takes() {
+        crate::testing::with_temp_ranch(|_| {
+            let id = message_id(&queue("hi", false).unwrap()).unwrap();
+            assert!(valid_id(&id), "{id}");
+            assert_eq!(message_id(&queue("/compact", true).unwrap()), None, "a command is not a message");
+            for bad in ["", "../1", "1.msg", "raw-1", "1 2", &"1".repeat(61)] {
+                assert!(!valid_id(bad), "{bad}");
+            }
+            // One that has already gone in is not an error: it's delivered.
+            hire_quietly();
+            assert_eq!(take_waiting("123-4").unwrap(), None);
+            assert!(take_waiting("../x").is_err());
+            assert_eq!(take_waiting(&id).unwrap().map(|p| message_id(&p).unwrap()), Some(id));
+        });
+    }
+
+    fn hire_quietly() {
+        let mut cfg = config::load_config();
+        cfg.cowpoke = Some(CowpokeConfig { name: "Dusty".into(), harness: Harness::Claude });
+        config::save_config(&cfg).unwrap();
+    }
 
     /// The brief goes through a shell. A name or barn with a quote in it must
     /// not end the argument early.

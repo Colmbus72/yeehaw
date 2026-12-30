@@ -183,6 +183,15 @@ fn handle_cowpoke_subcommand(args: &[String]) {
                 },
             }
         }
+        // Hands over one waiting message mid-turn. ID is from the tail's
+        // `inbox` event.
+        Some("now") => match args.get(3) {
+            Some(id) => match cowpoke::send_now(id) {
+                Ok(d) => print_delivery(d),
+                Err(e) => fail(e),
+            },
+            None => fail(anyhow::anyhow!("usage: yeehaw cowpoke now <id>")),
+        },
         // The forced command of a trusted cowpoke's key (see cowpoke_mail.rs).
         // Its sender is the --from written into authorized_keys; it never
         // looks at the command the client asked for.
@@ -386,7 +395,7 @@ fn handle_cowpoke_subcommand(args: &[String]) {
             None => println!("no cowpoke"),
         },
         _ => {
-            eprintln!("Usage: yeehaw cowpoke <hire NAME [--harness claude|codex|grok]|start|status|say [--from WHO|--to NAME] [TEXT]|tail --json [--lines N] [--follow]|answer allow|deny|choose CALL PICKS|agent ID|upload NAME BYTES|compact|deliver>");
+            eprintln!("Usage: yeehaw cowpoke <hire NAME [--harness claude|codex|grok]|start|status|say [--from WHO|--to NAME] [TEXT]|now ID|tail --json [--lines N] [--follow]|answer allow|deny|choose CALL PICKS|agent ID|upload NAME BYTES|compact|deliver>");
             eprintln!("  say reads TEXT from stdin when none is given. WHO defaults to {}.", cowpoke::OWNER);
             eprintln!("Mail between cowpokes: yeehaw cowpoke <pair NAME USER@HOST[:PORT]|key|trust KEY --as NAME|untrust NAME|trusted|neighbor add|remove|list|ping NAME>");
             std::process::exit(1);
