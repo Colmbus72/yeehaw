@@ -715,7 +715,13 @@ pub fn deliver() -> Result<Delivery> {
     // Pending was read before the lock; another sender may have taken it.
     let Ok(body) = std::fs::read_to_string(&next) else { return Ok(Delivery::Empty) };
     let raw = is_raw(&next);
-    if let Some(reason) = type_and_confirm(&w.pane_id, &body, raw, read_box)? {
+    // Grok's `/compact` takes no instructions either, and refuses the line
+    // rather than sending it: only the command goes in.
+    let text = match (raw, running_harness()) {
+        (true, Harness::Grok) => body.split_whitespace().next().unwrap_or_default(),
+        _ => body.as_str(),
+    };
+    if let Some(reason) = type_and_confirm(&w.pane_id, text, raw, read_box)? {
         return Ok(Delivery::Queued(reason));
     }
     let _ = std::fs::remove_file(&next);

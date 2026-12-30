@@ -84,7 +84,8 @@ fn parser() -> fn(&str) -> Vec<Value> {
 /// `user_message_chunk` or `agent_message_chunk`. A tool call is a
 /// `tool_call`, and its result the `tool_call_update` that carries a final
 /// `status`; the updates before that one only redraw the call. The rest
-/// (thoughts, hook runs, turn totals) is left out.
+/// A `compaction_checkpoint` marks a compaction. The rest (thoughts, hook
+/// runs, turn totals) is left out.
 pub fn grok_events_from_line(line: &str) -> Vec<Value> {
     let Ok(rec) = serde_json::from_str::<Value>(line) else { return Vec::new() };
     let t = rec["timestamp"].as_i64().unwrap_or(0);
@@ -123,10 +124,16 @@ pub fn grok_events_from_line(line: &str) -> Vec<Value> {
                     .filter_map(|b| b["content"]["text"].as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
+                // An MCP tool's output comes only in the raw form.
+                let text = match u["rawOutput"]["output"]["OkayOutput"].as_str() {
+                    Some(raw) if text.trim().is_empty() => raw.to_string(),
+                    _ => text,
+                };
                 out.push(json!({"type":"result","id":id,"t":t,"call":call,
                     "text":result_excerpt(&Value::String(text)),"error":status == Some("failed")}));
             }
         }
+        Some("compaction_checkpoint") => out.push(json!({"type":"compacted","t":t})),
         _ => {}
     }
     out
@@ -634,6 +641,12 @@ fn prompt_text(pane: &str) -> Option<String> {
         .map(|l| l.trim_matches(|c: char| c.is_whitespace() || "│╭╮╰╯─┌┐└┘".contains(c)).to_string())
         .filter(|l| !l.is_empty())
         .collect();
+    // Grok draws its approval menu down a heavy bar, under whatever else is
+    // on screen: the menu alone is the prompt.
+    let lines: Vec<String> = match lines.iter().position(|l| l.starts_with('┃')) {
+        Some(at) => lines[at..].iter().map(|l| l.trim_start_matches('┃').trim().to_string()).filter(|l| !l.is_empty()).collect(),
+        None => lines,
+    };
     let start = lines.len().saturating_sub(14);
     Some(lines[start..].join("\n")).filter(|s| !s.is_empty())
 }
@@ -1175,6 +1188,15 @@ mod tests {
         assert_eq!(e[0]["call"], "call-a-0");
         assert_eq!(e[0]["error"], false);
         assert!(e[0]["text"].as_str().unwrap().contains("oak"));
+
+        let mcp_done = grok(23, "session/update", json!({"sessionUpdate":"tool_call_update","toolCallId":"call-c-1",
+            "status":"completed","rawOutput":{"type":"MCP","tool_name":"get_wiki_section","server_name":"yeehaw",
+                "output":{"OkayOutput":"Rails are oak."}}}));
+        assert_eq!(grok_events_from_line(&mcp_done)[0]["text"], "Rails are oak.");
+
+        let compacted = grok(70, "_x.ai/session/update", json!({"sessionUpdate":"compaction_checkpoint",
+            "checkpoint_id":"0a1b2c3d-0000-4000-8000-000000000002","prompt_index_at_compaction":5}));
+        assert_eq!(grok_events_from_line(&compacted), vec![json!({"type":"compacted","t":1798603656})]);
 
         let refused = grok(22, "session/update", json!({"sessionUpdate":"tool_call_update","toolCallId":"call-b-0",
             "status":"failed","content":[{"type":"content","content":{"type":"text","text":"User rejected the execution"}}]}));
