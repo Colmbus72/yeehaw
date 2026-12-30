@@ -445,7 +445,7 @@ pub(crate) fn grok_home() -> PathBuf {
 }
 
 /// The hook file Yeehaw owns under Grok's home. Grok reads every `*.json` in
-/// its `hooks/` folder and trusts them without asking.
+/// its `hooks/` folder, and runs them once the session's folder is trusted.
 pub fn grok_hooks_path() -> PathBuf {
     grok_home().join("hooks").join("yeehaw.json")
 }
@@ -573,9 +573,6 @@ pub(crate) fn compose_grok_command(model: Option<&str>, context: &str, spill: Op
         format!("{GROK_SESSION_ENV}=1"),
         "grok".into(),
         "--no-auto-update".into(),
-        // Grok holds back every hook, the user's own included, until the
-        // folder is trusted, and asks on screen where no hook can say so.
-        "--trust".into(),
         "--allow".into(),
         single_quote(&format!("MCPTool({GROK_MCP_SERVER}__*)")),
     ];
@@ -855,11 +852,11 @@ YEEHAW_HOME = "/home/example/.yeehaw"
         let argv = sh_argv(&compose_grok_command(Some("example-model"), ctx, None).unwrap());
         assert_eq!(
             argv,
-            ["--no-auto-update", "--trust", "--allow", "MCPTool(yeehaw__*)", "-m", "example-model", "--rules", ctx],
+            ["--no-auto-update", "--allow", "MCPTool(yeehaw__*)", "-m", "example-model", "--rules", ctx],
         );
         assert_eq!(
             sh_argv(&compose_grok_command(None, "", None).unwrap()),
-            ["--no-auto-update", "--trust", "--allow", "MCPTool(yeehaw__*)"],
+            ["--no-auto-update", "--allow", "MCPTool(yeehaw__*)"],
         );
         let base = compose_grok_command(None, "", None).unwrap();
         let prompt = "--help me with it's \"quotes\"\nand lines";
