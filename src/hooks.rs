@@ -74,6 +74,18 @@ if [ "$EVENT" = "PostToolUse" ]; then
   grep -q '"needs"' "$SIGNAL_FILE" 2>/dev/null || exit 0
 fi
 
+# Grok runs SessionStart alongside the first prompt's UserPromptSubmit when
+# the prompt came on its command line, and either may finish first. So its
+# SessionStart waits a beat, and a session that started working in that time
+# is not put back to waiting.
+if [ "$EVENT" = "SessionStart" ] && [ -n "${YEEHAW_GROK:-}" ]; then
+  sleep 0.5
+  LATER=$(date +%s)
+  if grep -Eq "\"working\",\"updated\":($LATER|$((LATER - 1))|$((LATER - 2)))\}" "$SIGNAL_FILE" 2>/dev/null; then
+    STATUS="working"
+  fi
+fi
+
 mkdir -p "$SIGNAL_DIR"
 if [ "$STATUS" = "ended" ]; then
   rm -f "$SIGNAL_FILE"
@@ -543,6 +555,36 @@ mod tests {
             .expect("the installed hook should be runnable");
         child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
         assert!(child.wait().unwrap().success());
+    }
+
+    /// Grok's SessionStart can land after the UserPromptSubmit of a prompt
+    /// given on its command line; it must not put a working session back to
+    /// waiting. Anywhere else SessionStart means what it says.
+    #[test]
+    fn groks_late_session_start_leaves_a_working_session_working() {
+        crate::testing::with_temp_ranch(|ranch| {
+            crate::config::ensure_config_dirs();
+            let dir = ranch.dir.path();
+            let signal = dir.join("session-signals/_7.json");
+            let late_start = |grok: bool| {
+                let mut cmd = std::process::Command::new(hook_script_path());
+                cmd.args(["waiting", &dir.to_string_lossy(), "SessionStart"]).env("TMUX_PANE", "%7");
+                if grok {
+                    cmd.env("YEEHAW_GROK", "1");
+                } else {
+                    cmd.env_remove("YEEHAW_GROK");
+                }
+                assert!(cmd.stdin(std::process::Stdio::null()).status().unwrap().success());
+                std::fs::read_to_string(&signal).unwrap()
+            };
+            run_hook(dir, "working", "UserPromptSubmit", r#"{"sessionId":"abc-123"}"#);
+            assert!(late_start(true).contains("working"));
+            run_hook(dir, "working", "UserPromptSubmit", r#"{"session_id":"abc-123"}"#);
+            assert!(late_start(false).contains("waiting"));
+            // A signal left from long ago is no reason to skip a real start.
+            std::fs::write(&signal, "{\"status\":\"working\",\"updated\":1000}\n").unwrap();
+            assert!(late_start(true).contains("waiting"));
+        });
     }
 
     fn event_lines(ranch_dir: &std::path::Path) -> Vec<serde_json::Value> {

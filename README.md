@@ -26,7 +26,7 @@ Config lives in `~/.yeehaw/`. Press `n` from the dashboard to create your first 
 
 Prefer Codex? Press `a` (agents) on the dashboard and switch it on: `o` (or any free letter you pick) then starts a Codex session the same way, with the same MCP server and status. Each agent's key appears only while its CLI is on PATH. Sign in with `codex login` first; Yeehaw leaves accounts to the CLI.
 
-Grok Build works the same way: switch it on there and `x` starts a Grok session. Sign in with `grok login` first. Grok has no per-session flag for MCP servers or hooks, so the first Grok session Yeehaw starts adds a `yeehaw` server to `~/.grok/config.toml` (through `grok mcp add`) and writes `~/.grok/hooks/yeehaw.json`.
+Grok Build works the same way: switch it on there and `x` starts a Grok session. Sign in with `grok login` first. Grok has no per-session flag for MCP servers or hooks, so the first Grok session Yeehaw starts adds a `yeehaw` server to `~/.grok/config.toml` (through `grok mcp add`) and writes `~/.grok/hooks/yeehaw.json`. Every Grok session on the machine then has the yeehaw tools; the hooks do nothing outside sessions Yeehaw started. Yeehaw starts Grok with `--trust`, because Grok runs no hooks in a folder it has not been told to trust, and that marks the project's folder as trusted in Grok.
 
 ## Features
 

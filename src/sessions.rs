@@ -1,5 +1,5 @@
 //! Session tools for the cowpoke: list, start, read, steer and stop the agent
-//! sessions (Claude or Codex) in this machine's `yeehaw` tmux session, so the
+//! sessions (Claude, Codex or Grok) in this machine's `yeehaw` tmux session, so the
 //! cowpoke can hand long work to an ordinary, visible session and stay free
 //! to talk.
 //!
@@ -9,6 +9,11 @@
 //! its prompt on the command line, because Codex runs its `SessionStart` hook
 //! at the first turn, not at launch, and nothing is typed into it until that
 //! hook has been seen. And its conversation is read from its rollout file.
+//!
+//! Grok sessions take text exactly as Claude's do, read from Grok's own
+//! input box. They get their prompt on the command line as Codex's do, their
+//! conversation is read from the session's `updates.jsonl`, and a turn is
+//! stopped with Ctrl+C.
 //!
 //! Guardrails, not raw tmux: a session is named by its pane id (`%12`) and
 //! must be one of this machine's Claude windows (never the cowpoke's own).
@@ -203,6 +208,19 @@ fn pane_log(pane: &str) -> PaneLog {
 /// characters only.
 fn valid_session_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Grok's conversation for a session id: `sessions/<encoded cwd>/<id>/updates.jsonl`.
+/// Found by name, without opening any file.
+pub fn grok_updates_in(sessions: &Path, id: &str) -> Option<PathBuf> {
+    if !valid_session_id(id) {
+        return None;
+    }
+    std::fs::read_dir(sessions)
+        .ok()?
+        .flatten()
+        .map(|group| group.path().join(id).join("updates.jsonl"))
+        .find(|p| p.is_file())
 }
 
 /// Codex's rollout for a session id: `sessions/YYYY/MM/DD/rollout-…-<id>.jsonl`.
@@ -484,14 +502,14 @@ fn harness_of(s: &Session) -> Harness {
 }
 
 /// Why the box can't take text right now, if it can't.
-fn not_ready(pane: &str) -> Option<String> {
+fn not_ready(pane: &str, read_box: fn(&str) -> Option<String>) -> Option<String> {
     match signals::read_signal_any_age(pane).map(|s| s.status) {
         Some(SessionStatus::Waiting) | Some(SessionStatus::Idle) => {}
         Some(SessionStatus::Needs) => return Some("it's waiting on a permission prompt".into()),
         Some(SessionStatus::Working) => return Some("it's busy with a turn".into()),
         _ => return Some("it hasn't reported in yet".into()),
     }
-    if cowpoke::capture_screen(pane).and_then(|s| cowpoke::typed_in_box(&s)).is_some_and(|t| !t.is_empty()) {
+    if cowpoke::capture_screen(pane).and_then(|s| read_box(&s)).is_some_and(|t| !t.is_empty()) {
         return Some("something is typed in its box".into());
     }
     None
@@ -520,14 +538,16 @@ fn type_now(pane: &str, harness: Harness, text: &str) -> Result<Option<String>> 
         }
         return Ok(typed);
     }
-    if let Some(why) = not_ready(pane) {
+    // Grok goes the same way as Claude from here, reading its own box.
+    let read_box = cowpoke::box_reader(harness);
+    if let Some(why) = not_ready(pane, read_box) {
         return Ok(Some(why));
     }
     let before = signals::read_signal_any_age(pane).map(|s| s.updated).unwrap_or(0);
     cowpoke::type_into(pane, text, false)?;
-    if !cowpoke::submitted(pane, before, cowpoke::typed_in_box) {
+    if !cowpoke::submitted(pane, before, read_box) {
         let _ = Command::new("tmux").args(["send-keys", "-t", pane, "Enter"]).output();
-        if !cowpoke::submitted(pane, before, cowpoke::typed_in_box) {
+        if !cowpoke::submitted(pane, before, read_box) {
             return Ok(Some("couldn't confirm it took the text".into()));
         }
     }
@@ -590,9 +610,11 @@ pub fn stop(id: &str, close: bool, owner_asked: bool) -> Result<String> {
         let _ = std::fs::remove_dir_all(mail_dir(&s.pane));
         return Ok(format!("closed {} ({})", s.pane, s.name));
     }
-    let out = Command::new("tmux").args(["send-keys", "-t", &s.pane, "Escape"]).output().context("tmux failed")?;
-    tmux::check_tmux_ok(&out, "press Escape")?;
-    Ok(format!("pressed Escape in {} ({}); read_session to see where it stopped", s.pane, s.name))
+    // Grok cancels a turn with Ctrl+C; Escape there only opens the scrollback.
+    let (key, shown) = if harness_of(&s) == Harness::Grok { ("C-c", "Ctrl+C") } else { ("Escape", "Escape") };
+    let out = Command::new("tmux").args(["send-keys", "-t", &s.pane, key]).output().context("tmux failed")?;
+    tmux::check_tmux_ok(&out, &format!("press {shown}"))?;
+    Ok(format!("pressed {shown} in {} ({}); read_session to see where it stopped", s.pane, s.name))
 }
 
 // ---------------------------------------------------------------------------
@@ -712,6 +734,11 @@ pub fn read(id: &str, turns: Option<u32>) -> Result<String> {
             .as_deref()
             .and_then(|id| codex_rollout_in(&crate::harness::codex_home().join("sessions"), id))
             .map(|p| (p, crate::cowpoke_tail::codex_events_from_line as fn(&str) -> Vec<Value>))
+    } else if s.window_type == Harness::Grok.name() {
+        log.session
+            .as_deref()
+            .and_then(|id| grok_updates_in(&crate::harness::grok_home().join("sessions"), id))
+            .map(|p| (p, crate::cowpoke_tail::grok_events_from_line as fn(&str) -> Vec<Value>))
     } else {
         claude_projects()
             .and_then(|p| transcript_in(&p, &log))
@@ -1115,6 +1142,19 @@ mod tests {
     }
 
     // ----- Codex -----
+
+    #[test]
+    fn groks_updates_are_found_by_session_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = "0a1b2c3d-0000-7000-8000-000000000001";
+        let dir = tmp.path().join("%2Ftmp%2Fporch").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(grok_updates_in(tmp.path(), id), None, "a session folder with no conversation yet");
+        std::fs::write(dir.join("updates.jsonl"), "").unwrap();
+        assert_eq!(grok_updates_in(tmp.path(), id), Some(dir.join("updates.jsonl")));
+        assert_eq!(grok_updates_in(tmp.path(), "0a1b2c3d-0000-7000-8000-000000000009"), None);
+        assert_eq!(grok_updates_in(tmp.path(), "../etc"), None);
+    }
 
     /// A Codex session's conversation is the rollout named by its id, found
     /// by file name alone; an id that could walk out of the folder finds

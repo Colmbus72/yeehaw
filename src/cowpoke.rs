@@ -708,13 +708,14 @@ pub fn deliver() -> Result<Delivery> {
     }
     // Typing over a draft glues the message onto it and sends both, so a
     // message waits while anything is typed in the box.
-    if box_has_typing(&w.pane_id) {
+    let read_box = box_reader(running_harness());
+    if capture_screen(&w.pane_id).and_then(|s| read_box(&s)).is_some_and(|t| !t.is_empty()) {
         return Ok(Delivery::Queued("something is typed in the cowpoke's box; it gets this once that's sent".into()));
     }
     // Pending was read before the lock; another sender may have taken it.
     let Ok(body) = std::fs::read_to_string(&next) else { return Ok(Delivery::Empty) };
     let raw = is_raw(&next);
-    if let Some(reason) = type_and_confirm(&w.pane_id, &body, raw, typed_in_box)? {
+    if let Some(reason) = type_and_confirm(&w.pane_id, &body, raw, read_box)? {
         return Ok(Delivery::Queued(reason));
     }
     let _ = std::fs::remove_file(&next);
@@ -819,8 +820,42 @@ pub(crate) fn capture_screen(pane: &str) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn box_has_typing(pane: &str) -> bool {
-    capture_screen(pane).and_then(|s| typed_in_box(&s)).is_some_and(|t| !t.is_empty())
+/// The reader for a harness's input box. Grok takes text by Claude's rules
+/// (it reports in at startup, so its signal says when it is at its prompt)
+/// and differs only in how its box is drawn.
+pub(crate) fn box_reader(harness: Harness) -> fn(&str) -> Option<String> {
+    match harness {
+        Harness::Claude => typed_in_box,
+        Harness::Codex => typed_in_codex_box,
+        Harness::Grok => typed_in_grok_box,
+    }
+}
+
+/// What is typed in Grok's input box, the last rounded box on screen:
+///
+/// ```text
+/// ╭──────────────────────────────╮
+/// │ ❯ first line                 │
+/// │   second line                │
+/// ╰───────────── Grok 4.7 (high) ╯
+/// ```
+///
+/// `None` when the last box isn't the input box: an approval menu takes the
+/// box's place, which leaves the splash card as the last one drawn.
+pub fn typed_in_grok_box(screen: &str) -> Option<String> {
+    // Nothing faint is dropped, unlike for Claude: Grok draws what you type
+    // in light gray and shows no placeholder in an empty box.
+    let lines: Vec<String> = screen.lines().map(|l| strip_sgr(l, true)).collect();
+    let bottom = lines.iter().rposition(|l| l.trim_start().starts_with('╰'))?;
+    let top = lines[..bottom].iter().rposition(|l| l.trim_start().starts_with('╭'))?;
+    let mut inside = lines[top + 1..bottom].iter().map(|l| {
+        let l = l.trim();
+        let l = l.strip_prefix('│').unwrap_or(l);
+        l.strip_suffix('│').unwrap_or(l).trim()
+    });
+    let first = inside.next()?.strip_prefix('❯')?.trim();
+    let parts: Vec<&str> = std::iter::once(first).chain(inside).filter(|p| !p.is_empty()).collect();
+    Some(parts.join("\n"))
 }
 
 /// What is typed in Claude Code's input box: the lines between the last two
@@ -1507,6 +1542,35 @@ mod tests {
 
         let found = codex_conversation_in(&sessions, &home).expect("the cowpoke's session");
         assert_eq!(found, CodexSession { path: mine });
+    }
+
+    // Captures of Grok's input box.
+    fn grok_screen(inside: &[&str]) -> String {
+        let mut s = String::from("     ❯ an earlier prompt                  9:07 PM\n     done\n  ╭────────────────────────────────╮\n");
+        for l in inside {
+            s.push_str(&format!("  │ {l:<30} │\n"));
+        }
+        s + "  ╰──────────────── Grok 4.7 (high) ─╯\n  Shift+Tab:mode  │  Ctrl+x:shortcuts\n"
+    }
+
+    #[test]
+    fn grok_box_is_read_between_its_borders() {
+        assert_eq!(typed_in_grok_box(&grok_screen(&["❯"])), Some(String::new()));
+        assert_eq!(typed_in_grok_box(&grok_screen(&["❯ mend the fence"])), Some("mend the fence".into()));
+        assert_eq!(typed_in_grok_box(&grok_screen(&["❯ first line", "  second line"])), Some("first line\nsecond line".into()));
+        // As Grok draws it: a gray mark, then the typing in a lighter gray.
+        let coloured = "  \x1b[38;2;80;80;88m╭──────────╮\n  │\x1b[38;2;225;225;225m \x1b[38;2;200;200;200m❯ \
+            \x1b[38;2;225;225;225mdraft text   \x1b[38;2;80;80;88m│\n  ╰──────────╯\n";
+        assert_eq!(typed_in_grok_box(coloured), Some("draft text".into()));
+    }
+
+    /// An approval menu replaces the box; the splash card above is the last
+    /// rounded box left, and it is not the input box.
+    #[test]
+    fn grok_box_is_absent_under_an_approval_menu() {
+        let menu = "  ╭──────────────╮\n  │  Grok Build  │\n  ╰──────────────╯\n  ┃  2 (●) Yes, proceed\n  ┃  3 (○) No, reject\n";
+        assert_eq!(typed_in_grok_box(menu), None);
+        assert_eq!(typed_in_grok_box("no box at all\n"), None);
     }
 
     // Captures (tmux capture-pane -p -e) of Codex's input box.

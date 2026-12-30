@@ -472,6 +472,11 @@ pub const GROK_HOOK_EVENTS: &[(&str, Option<&str>, &str)] = &[
 
 /// The hook file's text: one group per entry of `hooks` (event, matcher,
 /// command), in the format Grok shares with Claude's settings.
+/// Set in the environment of every Grok session Yeehaw starts, and checked by
+/// each hook before it runs: the hook file is read by every Grok session on
+/// the machine, and the ones Yeehaw didn't start have nothing to report.
+pub const GROK_SESSION_ENV: &str = "YEEHAW_GROK";
+
 pub(crate) fn grok_hooks_json(hooks: &[(&str, Option<&str>, String)]) -> String {
     let mut events = serde_json::Map::new();
     for (event, matcher, command) in hooks {
@@ -497,7 +502,10 @@ pub(crate) fn grok_hooks_json(hooks: &[(&str, Option<&str>, String)]) -> String 
 fn write_grok_hooks() -> Result<()> {
     let hooks: Vec<(&str, Option<&str>, String)> = GROK_HOOK_EVENTS
         .iter()
-        .map(|(event, matcher, status)| (*event, *matcher, crate::hooks::hook_command_line(status, event)))
+        .map(|(event, matcher, status)| {
+            let run = crate::hooks::hook_command_line(status, event);
+            (*event, *matcher, format!("[ -z \"${GROK_SESSION_ENV}\" ] || {run}"))
+        })
         .collect();
     let path = grok_hooks_path();
     if let Some(dir) = path.parent() {
@@ -555,14 +563,19 @@ fn register_grok_mcp() -> Result<()> {
 /// session opened with nobody watching must not sit on an update. `--allow`
 /// approves the yeehaw tools ahead of time, what `--allowedTools` does for
 /// Claude. The context goes in as `--rules`, which Grok adds to its own
-/// system prompt.
+/// system prompt. [`GROK_SESSION_ENV`] in front marks the session as one
+/// Yeehaw started, which the hooks check.
 ///
 /// With `spill`, a long context is passed through a file there (see
 /// [`shell_arg`]) instead of inline.
 pub(crate) fn compose_grok_command(model: Option<&str>, context: &str, spill: Option<&Path>) -> Result<String> {
     let mut parts: Vec<String> = vec![
+        format!("{GROK_SESSION_ENV}=1"),
         "grok".into(),
         "--no-auto-update".into(),
+        // Grok holds back every hook, the user's own included, until the
+        // folder is trusted, and asks on screen where no hook can say so.
+        "--trust".into(),
         "--allow".into(),
         single_quote(&format!("MCPTool({GROK_MCP_SERVER}__*)")),
     ];
@@ -702,7 +715,7 @@ mod tests {
     fn sh_argv(cmd: &str) -> Vec<String> {
         let args = cmd
             .strip_prefix("codex ")
-            .or_else(|| cmd.strip_prefix("grok "))
+            .or_else(|| cmd.strip_prefix("YEEHAW_GROK=1 grok "))
             .expect("command starts with codex or grok");
         let out = std::process::Command::new("sh")
             .args(["-c", &format!("set -- {}; printf '%s\\0' \"$@\"", args)])
@@ -842,11 +855,11 @@ YEEHAW_HOME = "/home/example/.yeehaw"
         let argv = sh_argv(&compose_grok_command(Some("example-model"), ctx, None).unwrap());
         assert_eq!(
             argv,
-            ["--no-auto-update", "--allow", "MCPTool(yeehaw__*)", "-m", "example-model", "--rules", ctx],
+            ["--no-auto-update", "--trust", "--allow", "MCPTool(yeehaw__*)", "-m", "example-model", "--rules", ctx],
         );
         assert_eq!(
             sh_argv(&compose_grok_command(None, "", None).unwrap()),
-            ["--no-auto-update", "--allow", "MCPTool(yeehaw__*)"],
+            ["--no-auto-update", "--trust", "--allow", "MCPTool(yeehaw__*)"],
         );
         let base = compose_grok_command(None, "", None).unwrap();
         let prompt = "--help me with it's \"quotes\"\nand lines";

@@ -53,8 +53,10 @@ const BACKLOG_BYTES: u64 = 4 * 1024 * 1024;
 /// The transcript the cowpoke is writing: the newest `.jsonl` in its Claude
 /// project folder, or for a Codex cowpoke its session's rollout file.
 pub fn transcript() -> Option<PathBuf> {
-    if cowpoke::running_harness() == Harness::Codex {
-        return cowpoke::codex_conversation(&cowpoke::dir()).map(|s| s.path);
+    match cowpoke::running_harness() {
+        Harness::Codex => return cowpoke::codex_conversation(&cowpoke::dir()).map(|s| s.path),
+        Harness::Grok => return cowpoke::grok_conversation(&cowpoke::dir()),
+        Harness::Claude => {}
     }
     let projects = dirs::home_dir()?.join(".claude/projects");
     let folder = cowpoke::conversation_folder(&projects, &cowpoke::dir())?;
@@ -75,9 +77,71 @@ fn parser() -> fn(&str) -> Vec<Value> {
     }
 }
 
-/// Turn one line of a Grok session's `updates.jsonl` into events.
-pub fn grok_events_from_line(_line: &str) -> Vec<Value> {
-    Vec::new()
+/// Turn one line of a Grok session's `updates.jsonl` into events: the same
+/// events a Claude transcript yields.
+///
+/// Each line is one session update. A message arrives whole, as a single
+/// `user_message_chunk` or `agent_message_chunk`. A tool call is a
+/// `tool_call`, and its result the `tool_call_update` that carries a final
+/// `status`; the updates before that one only redraw the call. The rest
+/// (thoughts, hook runs, turn totals) is left out.
+pub fn grok_events_from_line(line: &str) -> Vec<Value> {
+    let Ok(rec) = serde_json::from_str::<Value>(line) else { return Vec::new() };
+    let t = rec["timestamp"].as_i64().unwrap_or(0);
+    let u = &rec["params"]["update"];
+    let id = rec["params"]["_meta"]["eventId"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}", rec["timestamp_us"]));
+    let call = u["toolCallId"].as_str().unwrap_or("");
+    let mut out = Vec::new();
+    match u["sessionUpdate"].as_str() {
+        Some(kind @ ("user_message_chunk" | "agent_message_chunk")) => {
+            let text = u["content"]["text"].as_str().unwrap_or("").trim();
+            if text.is_empty() {
+                return out;
+            }
+            if kind == "agent_message_chunk" {
+                out.push(json!({"type":"reply","id":id,"t":t,"text":text}));
+            } else {
+                let (from, body) = unwrap_envelope(text);
+                out.push(json!({"type":"message","id":id,"t":t,"from":from,"text":body}));
+            }
+        }
+        Some("tool_call") => {
+            let (name, input) = grok_tool(u);
+            out.push(json!({"type":"tool","id":id,"t":t,"name":name,"summary":tool_summary(&input),
+                "call":call,"detail":tool_detail(&input)}));
+        }
+        Some("tool_call_update") => {
+            let status = u["status"].as_str();
+            if matches!(status, Some("completed" | "failed")) {
+                let text = u["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|b| b["content"]["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                out.push(json!({"type":"result","id":id,"t":t,"call":call,
+                    "text":result_excerpt(&Value::String(text)),"error":status == Some("failed")}));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// A Grok tool call's name and input. An MCP tool is called through Grok's
+/// `use_tool`, which carries the real tool (`server__tool`) and its input
+/// inside its own; that one is shown, as Claude's `mcp__server__tool` is.
+fn grok_tool(update: &Value) -> (String, Value) {
+    let input = &update["rawInput"];
+    let name = update["_meta"]["x.ai/tool"]["name"].as_str().or(update["title"].as_str()).unwrap_or("tool");
+    match (name, input["tool_name"].as_str()) {
+        ("use_tool", Some(inner)) => (inner.replacen("__", " ", 1), input["tool_input"].clone()),
+        _ => (name.to_string(), input.clone()),
+    }
 }
 
 /// Turn one line of a Codex rollout into zero or more events: the same
@@ -481,7 +545,7 @@ pub fn agent_events(transcript: &Path, agent: &str) -> Result<Vec<Value>> {
 pub fn print_agent(agent: &str) -> Result<()> {
     anyhow::ensure!(
         cowpoke::running_harness() == Harness::Claude,
-        "helpers aren't available for a Codex cowpoke"
+        "helpers are only available for a Claude cowpoke"
     );
     let path = transcript().context("no cowpoke conversation on this barn")?;
     let mut out = std::io::stdout().lock();
@@ -694,6 +758,13 @@ pub fn answer(allow: bool) -> Result<()> {
     let status = crate::signals::read_signal_any_age(&w.pane_id).map(|s| s.status);
     anyhow::ensure!(status == Some(SessionStatus::Needs), "the cowpoke isn't waiting on a permission prompt");
     let screen = prompt_text(&w.pane_id).unwrap_or_default();
+    if cowpoke::running_harness() == Harness::Grok {
+        let key = grok_menu_key(&screen, allow)
+            .context("couldn't find that option in the prompt; answer it in the window")?;
+        let ok = std::process::Command::new("tmux").args(["send-keys", "-t", &w.pane_id, &key.to_string()]).status()?.success();
+        anyhow::ensure!(ok, "tmux send-keys failed");
+        return Ok(());
+    }
     let key = if allow {
         anyhow::ensure!(
             // `❯` Claude, `›` Codex: both draw their approval menu with the
@@ -708,6 +779,30 @@ pub fn answer(allow: bool) -> Result<()> {
     let ok = std::process::Command::new("tmux").args(["send-keys", "-t", &w.pane_id, key]).status()?.success();
     anyhow::ensure!(ok, "tmux send-keys failed");
     Ok(())
+}
+
+/// The key that answers Grok's approval menu. Grok numbers its options and
+/// takes the number itself as the answer, with no Enter:
+///
+/// ```text
+/// ┃  2 (●) Yes, proceed
+/// ┃  3 (○) No, reject (type to add feedback)
+/// ```
+///
+/// Allow is the first "Yes" option, deny the first "No". Escape only opens
+/// the scrollback there, so a deny has to be the number too.
+fn grok_menu_key(screen: &str, allow: bool) -> Option<char> {
+    let want = if allow { "Yes" } else { "No," };
+    screen.lines().find_map(|l| {
+        let l = l.trim_start_matches(|c: char| c.is_whitespace() || c == '┃');
+        let (key, rest) = l.split_once(' ')?;
+        let label = rest.strip_prefix("(●)").or_else(|| rest.strip_prefix("(○)"))?.trim_start();
+        let mut digits = key.chars();
+        match (digits.next(), digits.next()) {
+            (Some(d), None) if d.is_ascii_digit() && label.starts_with(want) => Some(d),
+            _ => None,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1000,6 +1095,107 @@ mod tests {
         let (e, _, _) = read_from(&p, 5, true, events_from_line).unwrap();
         assert_eq!(e.len(), 1);
         assert_eq!(e[0]["id"], "b");
+    }
+
+    // ----- Grok updates -----
+
+    fn grok(n: u32, method: &str, update: Value) -> String {
+        json!({"timestamp":1798603656,"timestamp_us":1798603656780057u64 + n as u64,"method":method,
+            "params":{"sessionId":"0a1b2c3d-0000-7000-8000-000000000001","update":update,
+                "_meta":{"eventId":format!("0a1b2c3d-0000-7000-8000-000000000001-{n}")}}})
+        .to_string()
+    }
+
+    #[test]
+    fn a_grok_conversation_reads_as_the_same_events() {
+        let typed = grok(4, "session/update", json!({"sessionUpdate":"user_message_chunk",
+            "content":{"type":"text","text":"Mend the fence"},"_meta":{"promptIndex":0}}));
+        let e = grok_events_from_line(&typed);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0]["type"], "message");
+        assert_eq!(e[0]["from"], "window");
+        assert_eq!(e[0]["text"], "Mend the fence");
+        assert_eq!(e[0]["t"], 1798603656);
+        assert_eq!(e[0]["id"], "0a1b2c3d-0000-7000-8000-000000000001-4");
+
+        let sent = grok(5, "session/update", json!({"sessionUpdate":"user_message_chunk","content":{"type":"text",
+            "text":"<ranch-message from=\"worm:nightly\" at=\"2026-12-14 14:40\">\nBuild failed.\n</ranch-message>"}}));
+        let e = grok_events_from_line(&sent);
+        assert_eq!(e[0]["from"], "worm:nightly");
+        assert_eq!(e[0]["text"], "Build failed.");
+
+        let reply = grok(16, "session/update", json!({"sessionUpdate":"agent_message_chunk",
+            "content":{"type":"text","text":"Mended.\n\nTwo rails replaced."}}));
+        let e = grok_events_from_line(&reply);
+        assert_eq!(e[0]["type"], "reply");
+        assert_eq!(e[0]["text"], "Mended.\n\nTwo rails replaced.");
+    }
+
+    /// Thoughts, hook runs and turn totals are Grok's own bookkeeping.
+    #[test]
+    fn grok_bookkeeping_is_left_out() {
+        let thought = grok(7, "session/update", json!({"sessionUpdate":"agent_thought_chunk",
+            "content":{"type":"text","text":"Working out which rail."}}));
+        let hook = grok(2, "_x.ai/session/update", json!({"sessionUpdate":"hook_execution","event_name":"session_start","runs":[]}));
+        let done = grok(28, "_x.ai/session/update", json!({"sessionUpdate":"turn_completed","stop_reason":"end_turn"}));
+        for l in [thought, hook, done] {
+            assert!(grok_events_from_line(&l).is_empty(), "{l}");
+        }
+        assert!(grok_events_from_line("not json").is_empty());
+    }
+
+    #[test]
+    fn grok_tool_calls_and_results_pair_up_by_call() {
+        let call = grok(17, "session/update", json!({"sessionUpdate":"tool_call","toolCallId":"call-a-0",
+            "title":"run_terminal_command","rawInput":{"command":"ls rails","description":"List the rails"},
+            "_meta":{"x.ai/tool":{"name":"run_terminal_command","kind":"execute"}}}));
+        let e = grok_events_from_line(&call);
+        assert_eq!(e[0]["type"], "tool");
+        assert_eq!(e[0]["name"], "run_terminal_command");
+        assert_eq!(e[0]["summary"], "List the rails");
+        assert_eq!(e[0]["call"], "call-a-0");
+
+        // An MCP tool goes through `use_tool`; the tool inside is the one shown.
+        let mcp = grok(19, "session/update", json!({"sessionUpdate":"tool_call","toolCallId":"call-c-1","title":"use_tool",
+            "rawInput":{"tool_name":"yeehaw__get_wiki_section","tool_input":{"project":"porch","path":"docs/rails.md"}},
+            "_meta":{"x.ai/tool":{"name":"use_tool","kind":"use_tool"}}}));
+        let e = grok_events_from_line(&mcp);
+        assert_eq!(e[0]["name"], "yeehaw get_wiki_section");
+        assert_eq!(e[0]["summary"], "docs/rails.md");
+
+        // Redrawn while it runs: not a result yet.
+        let running = grok(18, "session/update", json!({"sessionUpdate":"tool_call_update","toolCallId":"call-a-0",
+            "kind":"execute","title":"Execute `ls rails`","content":[{"type":"content","content":{"type":"text","text":"List the rails"}}]}));
+        assert!(grok_events_from_line(&running).is_empty());
+
+        let ok = grok(21, "session/update", json!({"sessionUpdate":"tool_call_update","toolCallId":"call-a-0",
+            "status":"completed","content":[{"type":"content","content":{"type":"text","text":"oak\npine\n"}}]}));
+        let e = grok_events_from_line(&ok);
+        assert_eq!(e[0]["type"], "result");
+        assert_eq!(e[0]["call"], "call-a-0");
+        assert_eq!(e[0]["error"], false);
+        assert!(e[0]["text"].as_str().unwrap().contains("oak"));
+
+        let refused = grok(22, "session/update", json!({"sessionUpdate":"tool_call_update","toolCallId":"call-b-0",
+            "status":"failed","content":[{"type":"content","content":{"type":"text","text":"User rejected the execution"}}]}));
+        assert_eq!(grok_events_from_line(&refused)[0]["error"], true);
+    }
+
+    #[test]
+    fn groks_approval_menu_is_answered_by_number() {
+        let menu = "┃  ›  List the rails\n┃  │ ls rails\n┃  → narrow scope\n┃\n┃  2 (●) Yes, proceed\n\
+            ┃  3 (○) No, reject (type to add feedback)\n┃  4 (○) Never allow: ls\n\
+            ┃    (○) Yes, and don't ask again for anything (always-approve mode)";
+        assert_eq!(grok_menu_key(menu, true), Some('2'));
+        assert_eq!(grok_menu_key(menu, false), Some('3'));
+        // An MCP tool's menu puts "Always allow" first and numbers on from it.
+        let tool = "┃  ›  Allow (Yeehaw) List Projects?\n┃  2 (○) Always allow: (Yeehaw) List Projects\n┃  3 (●) Yes\n\
+            ┃  4 (○) No, reject (type to add feedback)\n┃  5 (○) Never allow: (Yeehaw) List Projects";
+        assert_eq!(grok_menu_key(tool, true), Some('3'));
+        assert_eq!(grok_menu_key(tool, false), Some('4'));
+        // The input box, with something typed that looks like an option.
+        assert_eq!(grok_menu_key("❯ 2 (●) Yes\n  Grok 4.7", true), None);
+        assert_eq!(grok_menu_key("", false), None);
     }
 
     // ----- Codex rollouts -----
