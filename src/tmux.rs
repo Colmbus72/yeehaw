@@ -609,7 +609,9 @@ fn compose_claude_command(mcp_config: &str, allowed_tools: &str, settings: &str)
         // `single_quote`, not `shell_escape`: the settings blob is JSON, not a
         // path, so the leading-`~` expansion `shell_escape` performs has no
         // business anywhere near it.
-        single_quote(settings),
+        // The mark becomes the pane this shell runs in: out of the single
+        // quotes, the variable, and back in.
+        single_quote(settings).replace(crate::hooks::PANE_MARK, "'\"$TMUX_PANE\"'"),
     )
 }
 
@@ -2071,6 +2073,31 @@ mod tests {
                 command.contains(&expected.to_string_lossy().to_string()),
                 "the hook points outside this ranch: {command}",
             );
+        });
+    }
+
+    /// The hook command carries the pane it was launched in: it is the one
+    /// thing that stays with a conversation Claude moves to its daemon.
+    #[test]
+    fn a_launched_claude_session_names_its_own_pane_in_its_hooks() {
+        crate::testing::with_temp_ranch(|_| {
+            let run = |pane: Option<&str>| {
+                let mut sh = Command::new("sh");
+                match pane {
+                    Some(p) => sh.env("TMUX_PANE", p),
+                    None => sh.env_remove("TMUX_PANE"),
+                };
+                let out = sh
+                    .args(["-c", &claude_base_command().replacen("claude ", "printf '%s\\n' ", 1)])
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8(out.stdout).unwrap();
+                let settings = text.lines().skip_while(|l| *l != "--settings").nth(1).unwrap().to_string();
+                let v: serde_json::Value = serde_json::from_str(&settings).unwrap();
+                v["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap().to_string()
+            };
+            assert!(run(Some("%41")).ends_with(" Stop %41"));
+            assert!(run(None).trim_end().ends_with(" Stop"), "outside tmux there is no pane to name");
         });
     }
 

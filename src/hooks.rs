@@ -14,7 +14,7 @@ const HOOK_SCRIPT_CONTENT: &str = r#"#!/bin/bash
 # Yeehaw Claude Hook - writes session status for the CLI to read, and appends
 # one line per event to the ranch's event log for `yeehaw ranch watch`.
 #
-#   claude-hook STATUS [RANCH_DIR] [EVENT]
+#   claude-hook STATUS [RANCH_DIR] [EVENT] [PANE]
 #
 # EVENT is the Claude Code hook name. Sessions launched before the event log
 # existed pass only two arguments; they keep writing their signal and simply
@@ -27,7 +27,9 @@ STATUS="$1"
 # The env var and the $HOME default are for sessions started by hand.
 RANCH_DIR="${2:-${YEEHAW_HOME:-$HOME/.yeehaw}}"
 EVENT="${3:-}"
-PANE_ID="${TMUX_PANE:-unknown}"
+# PANE is the window Claude was launched in, written into the command at launch
+# (see `claude_settings_json`).
+PANE_ID="${4:-${TMUX_PANE:-unknown}}"
 SIGNAL_DIR="$RANCH_DIR/session-signals"
 SIGNAL_FILE="$SIGNAL_DIR/${PANE_ID//[^a-zA-Z0-9]/_}.json"
 # The question Claude is asking (AskUserQuestion) while its dialog is open, so
@@ -55,6 +57,36 @@ field() {
 # Claude and Codex name these in snake_case, Grok in camelCase.
 TOOL=$(field tool_name)
 [ -n "$TOOL" ] || TOOL=$(field toolName)
+SID=$(field session_id)
+[ -n "$SID" ] || SID=$(field sessionId)
+
+# Claude Code can move a conversation out of its window into a background
+# daemon. There it has no TMUX_PANE and a new session id, and its environment
+# is that of whichever session started the daemon, so the YEEHAW_ variables may
+# be another window's. PANE still names the right window, and WINDOW_FILE, which
+# the window's own session writes when it starts, holds the rest: the id of the
+# moved conversation, then the two variables.
+WINDOW_FILE="$SIGNAL_DIR/${PANE_ID//[^a-zA-Z0-9]/_}.window"
+note_window() {
+  mkdir -p "$SIGNAL_DIR"
+  printf '%s\n' "$1" "${YEEHAW_COWPOKE:-}" "${YEEHAW_SESSION_MAIL:-}" > "$WINDOW_FILE"
+}
+if [ -n "${4:-}" ] && [ -n "${TMUX_PANE:-}" ]; then
+  [ "$EVENT" = "SessionStart" ] && note_window ""
+elif [ -n "${4:-}" ]; then
+  MOVED_SID="" YEEHAW_COWPOKE="" YEEHAW_SESSION_MAIL=""
+  [ -f "$WINDOW_FILE" ] && { read -r MOVED_SID; read -r YEEHAW_COWPOKE; read -r YEEHAW_SESSION_MAIL; } < "$WINDOW_FILE"
+  if [ "$EVENT" = "SessionStart" ]; then
+    # `fork` is the move itself, which may be mid-turn, and `clear` gives the
+    # conversation another id. Neither changes what it is doing.
+    case "$(field source)" in fork|clear) note_window "$SID" ;; esac
+    exit 0
+  fi
+  # The daemon runs other conversations with these same settings.
+  [ -n "$SID" ] && [ "$SID" = "$MOVED_SID" ] || exit 0
+  # The window outlives the conversation's process.
+  [ "$STATUS" = "ended" ] && STATUS="waiting"
+fi
 
 if [ "$TOOL" = "AskUserQuestion" ]; then
   if [ "$EVENT" = "PreToolUse" ]; then
@@ -109,8 +141,6 @@ fi
 
 LINE="{\"v\":1,\"t\":$NOW,\"pane\":\"$PANE_ID\",\"event\":\"$EVENT\",\"status\":\"$STATUS\""
 CWD=$(field cwd)
-SID=$(field session_id)
-[ -n "$SID" ] || SID=$(field sessionId)
 [ -n "$TOOL" ] && LINE="$LINE,\"tool\":\"$TOOL\""
 [ -n "$CWD" ] && LINE="$LINE,\"cwd\":\"$CWD\""
 [ -n "$SID" ] && LINE="$LINE,\"session\":\"$SID\""
@@ -200,8 +230,8 @@ pub fn hook_script_current() -> bool {
 /// non-interactive mode, so the malformed config cost nothing at startup and
 /// simply never fired. That is why the dashboard's working/waiting display
 /// looked like a feature nobody had finished rather than a broken one.
-fn hook_command(status: &str, event: &str) -> serde_json::Value {
-    serde_json::json!({ "type": "command", "command": hook_command_line(status, event) })
+fn hook_command(status: &str, event: &str, pane: &str) -> serde_json::Value {
+    serde_json::json!({ "type": "command", "command": format!("{}{pane}", hook_command_line(status, event)) })
 }
 
 /// The shell command one hook runs: `claude-hook STATUS RANCH EVENT`.
@@ -225,9 +255,15 @@ pub(crate) fn hook_command_line(status: &str, event: &str) -> String {
 
 /// Get the Claude settings hooks configuration as JSON.
 ///
-/// Passed to `claude --settings` for the sessions Yeehaw launches, and printed
-/// by `yeehaw hooks install` for sessions the user starts themselves.
+/// Printed by `yeehaw hooks install` for sessions the user starts themselves.
+/// Those Yeehaw launches get [`claude_settings_json`].
 pub fn get_claude_hooks_config() -> serde_json::Value {
+    hooks_config("")
+}
+
+/// The config, with `pane` at the end of every command.
+fn hooks_config(pane: &str) -> serde_json::Value {
+    let hook_command = |status, event| hook_command(status, event, pane);
     serde_json::json!({
         "hooks": {
             // No matcher: every way a session starts (startup, resume, clear,
@@ -285,9 +321,16 @@ pub fn get_claude_hooks_config() -> serde_json::Value {
 /// would have to be written somewhere, kept alive for the life of the session,
 /// and cleaned up after a session that may outlive the process that launched
 /// it; the string has none of that and is a few hundred bytes.
+///
+/// Each command ends with [`PANE_MARK`]. The launch command has the shell put
+/// the pane's id there: Claude keeps these settings with a conversation it
+/// moves to its daemon, where the environment no longer says which pane it was.
 pub fn claude_settings_json() -> String {
-    get_claude_hooks_config().to_string()
+    hooks_config(&format!(" {PANE_MARK}")).to_string()
 }
+
+/// Where `tmux::compose_claude_command` puts the pane's id.
+pub(crate) const PANE_MARK: &str = "@YEEHAW_PANE@";
 
 /// Install the bundled yeehaw-project-setup skill to ~/.yeehaw/skills/
 pub fn install_skill() -> anyhow::Result<PathBuf> {
@@ -584,6 +627,117 @@ mod tests {
             // A signal left from long ago is no reason to skip a real start.
             std::fs::write(&signal, "{\"status\":\"working\",\"updated\":1000}\n").unwrap();
             assert!(late_start(true).contains("waiting"));
+        });
+    }
+
+    /// A hook as Claude's background daemon runs it: no tmux in the
+    /// environment, the window's pane in the command, and variables that
+    /// belong to whichever session started the daemon.
+    fn run_moved_hook(ranch_dir: &std::path::Path, status: &str, event: &str, stdin: &str) {
+        run_launched_hook(ranch_dir, status, event, stdin, &[("YEEHAW_COWPOKE", "/another/windows/yeehaw")]);
+    }
+
+    fn run_launched_hook(ranch_dir: &std::path::Path, status: &str, event: &str, stdin: &str, env: &[(&str, &str)]) {
+        use std::io::Write;
+        let mut child = std::process::Command::new(super::hook_script_path())
+            .args([status, &ranch_dir.to_string_lossy(), event, "%7"])
+            .env("HOME", ranch_dir)
+            .env_remove("YEEHAW_HOME")
+            .env_remove("TMUX_PANE")
+            .env_remove("YEEHAW_COWPOKE")
+            .env_remove("YEEHAW_SESSION_MAIL")
+            .envs(env.iter().copied())
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("the installed hook should be runnable");
+        child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    fn status_of_7() -> Option<crate::signals::SessionStatus> {
+        crate::signals::read_signal("%7").map(|s| s.status)
+    }
+
+    /// Claude Code can move a conversation into its background daemon. The
+    /// move gives it a new session id and drops `TMUX_PANE`, and the window's
+    /// status used to stay whatever it was at that moment.
+    #[test]
+    fn a_moved_conversation_keeps_reporting_for_its_window() {
+        crate::testing::with_temp_ranch(|ranch| {
+            use crate::signals::SessionStatus::*;
+            crate::config::ensure_config_dirs();
+            let dir = ranch.dir.path();
+            run_launched_hook(dir, "waiting", "SessionStart", r#"{"session_id":"a1","source":"startup"}"#, &[("TMUX_PANE", "%7")]);
+            run_launched_hook(dir, "working", "PreToolUse", r#"{"session_id":"a1","tool_name":"Bash"}"#, &[("TMUX_PANE", "%7")]);
+
+            run_moved_hook(dir, "waiting", "SessionStart", r#"{"session_id":"b2","source":"fork"}"#);
+            assert_eq!(status_of_7(), Some(Working), "moving mid-turn does not end the turn");
+            run_moved_hook(dir, "waiting", "Stop", r#"{"session_id":"b2"}"#);
+            assert_eq!(status_of_7(), Some(Waiting));
+            assert_eq!(event_lines(dir).last().unwrap()["pane"], "%7");
+
+            // `/clear` changes the id again.
+            run_moved_hook(dir, "ended", "SessionEnd", r#"{"session_id":"b2","reason":"clear"}"#);
+            assert_eq!(status_of_7(), Some(Waiting), "the window is still there");
+            run_moved_hook(dir, "waiting", "SessionStart", r#"{"session_id":"c3","source":"clear"}"#);
+            run_moved_hook(dir, "working", "UserPromptSubmit", r#"{"session_id":"c3"}"#);
+            assert_eq!(status_of_7(), Some(Working));
+        });
+    }
+
+    /// The daemon also starts a spare session with the same settings, and
+    /// more when a new task is typed into its list. None is the window's.
+    #[test]
+    fn another_conversation_in_the_daemon_does_not_speak_for_the_window() {
+        crate::testing::with_temp_ranch(|ranch| {
+            crate::config::ensure_config_dirs();
+            let dir = ranch.dir.path();
+            run_launched_hook(dir, "waiting", "SessionStart", r#"{"session_id":"a1","source":"startup"}"#, &[("TMUX_PANE", "%7")]);
+            run_moved_hook(dir, "waiting", "SessionStart", r#"{"session_id":"b2","source":"fork"}"#);
+            run_moved_hook(dir, "working", "UserPromptSubmit", r#"{"session_id":"b2"}"#);
+
+            run_moved_hook(dir, "waiting", "SessionStart", r#"{"session_id":"z9","source":"startup"}"#);
+            run_moved_hook(dir, "waiting", "Stop", r#"{"session_id":"z9"}"#);
+            run_moved_hook(dir, "ended", "SessionEnd", r#"{"session_id":"z9","reason":"other"}"#);
+
+            assert_eq!(status_of_7(), Some(crate::signals::SessionStatus::Working));
+            assert!(event_lines(dir).iter().all(|e| e["session"] != "z9"));
+        });
+    }
+
+    /// Which binary delivers the cowpoke's mail is read from its own window,
+    /// not from the daemon's environment, which may be another window's.
+    #[test]
+    fn a_moved_conversation_delivers_mail_only_if_its_own_window_is_the_cowpokes() {
+        crate::testing::with_temp_ranch(|ranch| {
+            use std::os::unix::fs::PermissionsExt;
+            crate::config::ensure_config_dirs();
+            let dir = ranch.dir.path();
+            let fake = |name: &str| {
+                let path = dir.join(name);
+                std::fs::write(&path, format!("#!/bin/sh\necho \"$@\" >> '{}.ran'\n", path.display())).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                path.to_string_lossy().into_owned()
+            };
+            let (mine, other) = (fake("mine"), fake("other"));
+            let ran = |p: &str| std::path::Path::new(&format!("{p}.ran")).exists();
+            std::fs::create_dir_all(dir.join("cowpoke/inbox")).unwrap();
+            std::fs::write(dir.join("cowpoke/inbox/1.msg"), "hi").unwrap();
+            let moved_stop = || {
+                run_moved_hook(dir, "waiting", "SessionStart", r#"{"session_id":"b2","source":"fork"}"#);
+                run_launched_hook(dir, "waiting", "Stop", r#"{"session_id":"b2"}"#, &[("YEEHAW_COWPOKE", &other)]);
+            };
+
+            // An ordinary window, in a daemon the cowpoke started.
+            run_launched_hook(dir, "waiting", "SessionStart", r#"{"session_id":"a1"}"#, &[("TMUX_PANE", "%7")]);
+            moved_stop();
+            assert!(!ran(&other), "an ordinary session is not the cowpoke");
+
+            // The cowpoke's window, in a daemon someone else started.
+            run_launched_hook(dir, "waiting", "SessionStart", r#"{"session_id":"a1"}"#, &[("TMUX_PANE", "%7"), ("YEEHAW_COWPOKE", &mine)]);
+            std::fs::remove_file(format!("{mine}.ran")).unwrap();
+            moved_stop();
+            assert!(ran(&mine) && !ran(&other));
         });
     }
 
